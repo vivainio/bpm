@@ -1,0 +1,190 @@
+/// Text helpers with no effects.
+namespace bpm
+
+pub fn tilde(path: str, home: str) -> str {
+    if path == home { return "~" }
+    if !home.is_empty() && path.starts_with("$home/") { "~${path[home.len()..path.len()]}" } else { path.clone() }
+}
+
+/// A leading `~` as the home directory.
+pub fn expand(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { "$home${path[1..path.len()]}" } else { path.clone() }
+}
+
+pub fn basename(path: str) -> str {
+    let parts = path.split("/")
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        if !parts[i].is_empty() { return parts[i].clone() }
+    }
+    path.clone()
+}
+
+/// Compact age such as `5m`, `3d`, `2y`.
+pub fn age(then: u64, now: u64) -> str {
+    if then == 0 { return "" }
+    let s = if now > then { now - then } else { 0 }
+    if s < 3600 { "${s / 60}m" } else if s < 86400 { "${s / 3600}h" } else if s < 2592000 { "${s / 86400}d" } else if s < 31536000 { "${s / 2592000}mo" } else { "${s / 31536000}y" }
+}
+
+/// On one line, with runs of blanks as one space.
+pub fn oneline(text: str) -> str {
+    let words: Vec<str> = []
+    for l in text.lines() {
+        for w in l.replace("\t", " ").split(" ") {
+            if !w.is_empty() { words.push(w.clone()) }
+        }
+    }
+    std.text.join(words, " ")
+}
+
+/// At most `max` bytes, cut between characters.
+pub fn clip(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let end = text.floor_char_boundary(max)
+    "${text[0..end]}…"
+}
+
+pub fn first_line(text: str, max: u64) -> str {
+    for l in text.trim().lines() { return clip(l, max) }
+    ""
+}
+
+/// `'text'` for a POSIX shell.
+pub fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// A string literal for SQLite.
+pub fn sql_text(text: str) -> str { "'${text.replace("'", "''")}'" }
+
+/// `owner/name`, lowercased, for a GitHub remote; empty for others.
+pub fn slug_from_url(remote: str) -> str {
+    let url = remote.trim().clone()
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    if url.ends_with(".git") { url = url[0..url.len() - 4].clone() }
+    let after_scheme = url.find("://") ?? std.u64.MAX
+    if after_scheme != std.u64.MAX { url = url[after_scheme + 3..url.len()].clone() }
+    let parts = url.replace(":", "/").split("/")
+    if parts.len() != 3 { return "" }
+    // Also matches SSH host aliases such as `github-work`.
+    if !parts[0].contains("github") || parts[1].is_empty() || parts[2].is_empty() { return "" }
+    std.text.ascii_lower_str("${parts[1]}/${parts[2]}")
+}
+
+/// zoxide's frecency: rank weighted by how recently the directory was visited.
+pub fn frecency(rank: f64, last: u64, now: u64) -> f64 {
+    let s = if now > last { now - last } else { 0 }
+    if s < 3600 { rank * 4.0 } else if s < 86400 { rank * 2.0 } else if s < 604800 { rank * 0.5 } else { rank * 0.25 }
+}
+
+pub struct Visit { pub path: str, pub rank: f64, pub last: u64 }
+
+/// Parses zoxide's `<last> <rank> <path>`, where the path may contain spaces.
+pub fn parse_visit(text: str) -> Option<Visit> {
+    let parts = text.replace("\t", " ").trim().split(" ")
+    let i: u64 = 0
+    let fields: Vec<str> = []
+    while fields.len() < 2 {
+        if i >= parts.len() { return .None }
+        if !parts[i].is_empty() { fields.push(parts[i].clone()) }
+        i += 1
+    }
+    let path = std.text.join(parts.slice(i, parts.len()), " ").trim().clone()
+    let last: Option<u64> = try std.num.parse_u64(fields[0])
+    let rank: Option<f64> = try std.num.parse_f64(fields[1])
+    match (last, rank) {
+        (.Some(l), .Some(r)) if !path.is_empty() => .Some(Visit { path, rank: r, last: l })
+        _ => .None
+    }
+}
+
+pub struct Change { pub code: str, pub path: str, pub orig: str = "" }
+
+pub struct Status {
+    pub head: str = ""
+    pub upstream: str = ""
+    pub ahead: str = "0"
+    pub behind: str = "0"
+    pub stashes: str = "0"
+    pub changes: Vec<Change> = []
+}
+
+/// The fields from `n` on, which may be a path with spaces.
+fn rest(fields: Vec<str>, n: u64) -> str {
+    if fields.len() > n { std.text.join(fields.slice(n, fields.len()), " ") } else { "" }
+}
+
+/// Parses `git status --porcelain=v2 --branch --show-stash -z`.
+pub fn parse_status(raw: str) -> Status {
+    let s = Status {}
+    let records = raw.split("\0")
+    let i: u64 = 0
+    while i < records.len() {
+        let f = records[i].split(" ")
+        i += 1
+        if f.len() < 2 { continue }
+        match f[0] {
+            "#" => match f[1] {
+                "branch.head" => s.head = rest(f, 2)
+                "branch.upstream" => s.upstream = rest(f, 2)
+                "branch.ab" => if f.len() == 4 {
+                    s.ahead = f[2].replace("+", "")
+                    s.behind = f[3].replace("-", "")
+                }
+                "stash" => s.stashes = rest(f, 2)
+                _ => {}
+            }
+            "?" => s.changes.push(Change { code: "??", path: rest(f, 1) })
+            "1" => s.changes.push(Change { code: f[1].replace(".", " "), path: rest(f, 8) })
+            "u" => s.changes.push(Change { code: f[1].replace(".", " "), path: rest(f, 10) })
+            "2" => {
+                // Renames carry the original path as an extra record.
+                let orig = if i < records.len() { records[i].clone() } else { "" }
+                i += 1
+                s.changes.push(Change { code: f[1].replace(".", " "), path: rest(f, 9), orig })
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
+/// The branch and what differs, for a list row.
+pub fn summary(s: Status) -> str {
+    let out = s.head.clone()
+    if !s.changes.is_empty() { out.push(" ●${s.changes.len()}") }
+    if s.ahead != "0" { out.push(" ↑${s.ahead}") }
+    if s.behind != "0" { out.push(" ↓${s.behind}") }
+    out
+}
+
+pub fn project_of(name: str, projects: Vec<Project>) -> str {
+    for p in projects {
+        for prefix in p.prefixes {
+            if name.starts_with(prefix) { return p.name.clone() }
+        }
+    }
+    ""
+}
+
+/// Where a clone of a repository called `name` belongs.
+pub fn expected_path(name: str, c: Config) -> str {
+    let project = project_of(name, c.projects)
+    if project.is_empty() { "${c.repos_root}/$name" } else { "${c.repos_root}/$project/$name" }
+}
+
+/// Indexes of the items that match an fzf-style filter, in list order.
+pub fn matching(items: Vec<Item>, filter: str) -> Vec<u64> {
+    let texts = [i.filter.clone() for i in items]
+    let m = fuzzy.Matcher.new(.Smart)
+    let hits = [r.index for r in m.rank_lines(filter, texts.view_of(), 0, .Fuzzy)]
+    hits.sort()
+    hits
+}
+
+/// The same for plain lines, best match first.
+pub fn ranked(lines: Vec<str>, filter: str, limit: u64) -> Vec<u64> {
+    let m = fuzzy.Matcher.new(.Smart)
+    [r.index for r in m.rank_lines(filter, lines.view_of(), limit, .Fuzzy)]
+}

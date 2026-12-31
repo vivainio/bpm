@@ -1,109 +1,129 @@
+/// A window on your directories, repositories, pull requests, AI sessions and Jira issues.
 namespace bpm
 
-pub enum Msg { Filter(str), Select(u64), Up, Down }
-
-pub struct State {
-    pub home: str
-    pub dirs: Vec<Dir>
-    pub filter: str = ""
-    /// Indexes into `dirs` that match the filter.
-    pub shown: Vec<u64> = []
-    /// Index into `shown`.
-    pub sel: u64 = 0
-    pub details: Details = Details {}
-}
-
-/// Rows kept above the selection before the list starts to move.
-fn lead() -> u64 { 14 }
-
-pub fn refilter(mut s: State) {
-    s.shown.clear()
-    for i in 0..s.dirs.len() {
-        if matches(s.dirs[i].path, s.filter) { s.shown.push(i) }
-    }
-    s.sel = 0
-}
-
-fn show_selected(mut s: State) needs { std.sys.Process } {
-    s.details = if s.shown.is_empty() { Details {} } else { load_details(s.dirs[s.shown[s.sel]].path) }
-}
-
-fn tilde(path: str, home: str) -> str {
-    if path.starts_with(home) { "~${path[home.len()..path.len()]}" } else { path.clone() }
-}
-
-fn draw(s: State, mut v: ui.View<Msg>) {
-    let t = ui.Theme.dark()
-    let dim = v.style(ui.Style { color: .Some(t.muted) })
-    let plain = v.style(ui.Style {})
-    let row = v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0), radius: 6.0, hover_bg: .Some(t.surface) })
-    let picked = v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0), radius: 6.0, bg: .Some(t.border) })
-
-    v.key(ui.KeyIn.Up, ui.Mods {}, Msg.Up)
-    v.key(ui.KeyIn.Down, ui.Mods {}, Msg.Down)
-    v.row("root", ui.Box { h: .Fill, gap: 12.0 }.with_pad_all(12.0)) { mut v =>
-        v.col("left", ui.Box { w: .Fixed(360.0), h: .Fill, gap: 8.0 }) { mut v =>
-            v.field("filter", "Filter directories", s.filter, ui.FieldSpec {}) { move text => Msg.Filter(text) }
-            v.scroll("dirs", ui.Box { h: .Fill }) { mut v =>
-                let start = if s.sel > lead() { s.sel - lead() } else { 0 }
-                for i in start..s.shown.len() {
-                    let d = s.shown[i]
-                    let mark = match s.dirs[d].kind {
-                        .Pinned => "★ "
-                        .Repo => "● "
-                        .Plain => "   "
-                    }
-                    v.row_ix(d, ui.Box { style: if i == s.sel { picked } else { row } }) { mut v =>
-                        v.on_click(Msg.Select(i))
-                        v.text("name", "$mark${tilde(s.dirs[d].path, s.home)}", plain)
-                    }
-                }
-            }
-        }
-        v.scroll("detail", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
-            if !s.shown.is_empty() {
-                v.text("path", tilde(s.dirs[s.shown[s.sel]].path, s.home), plain)
-                v.text("head", s.details.head, dim)
-                if !s.details.branches.is_empty() {
-                    v.spacer("gap1", .Fixed(1.0), .Fixed(12.0))
-                    v.text("bh", "BRANCHES", dim)
-                    for i in 0..s.details.branches.len() {
-                        v.row_ix(i, ui.Box {}) { mut v => v.text("b", s.details.branches[i], plain) }
-                    }
-                    v.spacer("gap2", .Fixed(1.0), .Fixed(12.0))
-                    let title = if s.details.changes.is_empty() { "CLEAN" } else { "CHANGES (${s.details.changes.len()})" }
-                    v.text("ch", title, dim)
-                    v.col("changes", ui.Box {}) { mut v =>
-                        for i in 0..s.details.changes.len() {
-                            v.row_ix(i, ui.Box {}) { mut v => v.text("c", s.details.changes[i], plain) }
-                        }
-                    }
-                }
-            }
-        }
+/// Performs jobs until the channel is closed.
+fn work(jobs: std.sync.Channel<Job>, results: std.sync.Channel<Answer>, cfg: Config) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    loop {
+        let next: Option<Job> = try jobs.recv()
+        let .Some(job) = next else { break }
+        let _ = results.send(perform(job, cfg))
     }
 }
 
-fn update(mut s: State, move msg: Msg) needs { std.sys.Process } {
-    match move msg {
-        Msg.Filter(text) => {
-            s.filter = text
-            refilter(mut s)
-        }
-        Msg.Select(i) => s.sel = i
-        Msg.Up => s.sel = if s.sel > 0 { s.sel - 1 } else { 0 }
-        Msg.Down => s.sel = if s.sel + 1 < s.shown.len() { s.sel + 1 } else { s.sel }
+/// Focuses the text field of the screen that has just opened.
+fn focus_field(s: State, mut cmds: ui.Cmds<Msg>) {
+    let main = ui.key("root").child("main")
+    match s.overlay {
+        .None => cmds.focus(main.child("panes").child("left").child("filter"))
+        .Picker => cmds.focus(main.child("find"))
+        _ => {}
     }
-    show_selected(mut s)
+}
+
+/// Scrolls so that the row at `at` is in the middle.
+fn reveal(list: ui.Id, at: u64, height: f32, mut cmds: ui.Cmds<Msg>) {
+    let y = at.to_f32() * ROW_H - height / 2.0 + ROW_H
+    cmds.animate(list, .Scroll, if y > 0.0 { y } else { 0.0 }, motion.INSTANT)
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let home = std.sys.Env.var("HOME") ?? ""
-        let dirs = load_dirs(home)
-        let state = State { home, dirs }
-        refilter(mut state)
-        show_selected(mut state)
-        ui.app.run("bpm", 1000.0, 640.0, move state, draw) { s, move msg, _cmds => update(mut s, move msg) }
+        let (cfg, problem) = load_config(home)
+        let s = State.new(cfg.clone(), std.sys.Clock.wall().ns.to_u64() / 1000000000)
+        s.message = problem
+        s.issue_sort = std.sys.Fs.read_text("$home/.local/share/bpm/jira-sort") ?? "updated"
+        s.issue_pins = [l.clone() for l in (std.sys.Fs.read_text("$home/.local/share/bpm/jira-pins") ?? "").lines()]
+        let args = std.os.args()
+        let words: Vec<str> = []
+        let view: Tab = .Dirs
+        let i: u64 = 0
+        while i < args.len() {
+            if args[i] == "--view" && i + 1 < args.len() {
+                let .Some(t) = tab_named(args[i + 1]) else {
+                    std.sys.Stdio.eprintln("bpm: no view called ${args[i + 1]}; there are dirs, repos, prs, sessions, jobs and jira")
+                    return 1
+                }
+                view = t
+                i += 1
+            } else if args[i].starts_with("-") {
+                std.sys.Stdio.eprintln("usage: bpm [--view NAME] [FILTER...]")
+                return if args[i] == "--help" || args[i] == "-h" { 0 } else { 1 }
+            } else { words.push(args[i].clone()) }
+            i += 1
+        }
+        s.lists[tab_ix(view)].filter = std.text.join(words, " ")
+        start(mut s, view)
+
+        // Urgent work has workers of its own, so that it never waits for the many `git status`.
+        let urgent: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+        let other: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+        let results: std.sync.Channel<Answer> = std.sync.Channel.unbounded()
+        let code: u8 = 0
+        scope {
+            let u1 = fork { work(urgent, results, cfg) }
+            let u2 = fork { work(urgent, results, cfg) }
+            let u3 = fork { work(urgent, results, cfg) }
+            let o1 = fork { work(other, results, cfg) }
+            let o2 = fork { work(other, results, cfg) }
+            // The window is only reached from this thread.
+            provide { ui.WindowHost } {
+                let r = ui.app.Runner.open<ui.app.Main, Msg>()
+                let opened = false
+            let focused = false
+                loop {
+                    for a in s.queue {
+                        let _ = if a.urgent { urgent.send(a.job.clone()) } else { other.send(a.job.clone()) }
+                    }
+                    s.queue.clear()
+                    let more = r.next(
+                        mut s,
+                        { s, mut sh =>
+                            sh.window(ui.app.MAIN, "bpm", 1200.0, 760.0)
+                            sh.on_change { w => Msg.Size { h: w.h } }
+                            if s.pending > 0 { sh.every("poll", std.time.millis(40), .Poll) }
+                        },
+                        { _w, s, mut v => draw(s, mut v) },
+                        { mut s, move msg, mut cmds =>
+                            let overlay = s.overlay
+                            let tab = s.tab
+                            let ix = tab_ix(tab)
+                            let sel = s.lists[ix].sel
+                            let file = s.files_sel
+                            loop {
+                                let got = results.try_recv()
+                                let .Ok(a) = move got else { break }
+                                apply(mut s, move a)
+                            }
+                            let keyed = msg is .Up | .Down
+                            s.now = std.sys.Clock.wall().ns.to_u64() / 1000000000
+                            update(mut s, move msg)
+                            if s.overlay != overlay || s.tab != tab || !focused { focus_field(s, mut cmds) }
+                            focused = true
+                            let main = ui.key("root").child("main")
+                            if keyed && s.lists[ix].sel != sel { reveal(main.child("panes").child("left").child("list"), s.lists[ix].sel, s.height - 140.0, mut cmds) }
+                            if keyed && s.files_sel != file { reveal(main.child("files"), s.files_sel, s.height - 120.0, mut cmds) }
+                        },
+                    )
+                    if !opened {
+                        opened = true
+                        if !r.is_open(ui.app.MAIN) { code = 2 }
+                    }
+                    if !more { break }
+                }
+                r.close()
+            }
+            std.sync.Channel.close(urgent)
+            std.sync.Channel.close(other)
+            std.tasks.Task.join_ok(move u1)
+            std.tasks.Task.join_ok(move u2)
+            std.tasks.Task.join_ok(move u3)
+            std.tasks.Task.join_ok(move o1)
+            std.tasks.Task.join_ok(move o2)
+        }
+        std.sync.Channel.release(move urgent)
+        std.sync.Channel.release(move other)
+        std.sync.Channel.release(move results)
+        code
     }
 }

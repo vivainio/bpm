@@ -1,12 +1,60 @@
 namespace bpm
 
-test "filter needs every term, ignoring case" {
-    assert matches("/Users/a/r/Blood-Project", "blood proj")
-    assert matches("/x", "")
-    assert !matches("/Users/a/r/blood", "blood proj")
+fn sample(filter: str) -> Item { Item { kind: .Dir, id: filter.clone(), name: "", filter: filter.clone() } }
+
+fn hits(texts: Vec<str>, filter: str) -> Vec<u64> { matching([sample(t) for t in texts], filter) }
+
+test "filters use fzf syntax and keep list order" {
+    let texts: Vec<str> = ["~/r/projj", "~/r/Other", "~/t/proj"]
+    assert hits(texts, "") == [0, 1, 2]
+    assert hits(texts, "rpj") == [0]
+    assert hits(texts, "'rpj") == []
+    assert hits(texts, "^~/r jj$") == [0]
+    assert hits(texts, "!proj") == [1]
+    assert hits(texts, "other") == [1]
+    assert hits(texts, "OTHER") == []
 }
 
 test "recent visits score higher" {
     assert frecency(8.0, 10000000, 10000000) == 32.0
     assert frecency(8.0, 0, 10000000) == 2.0
+}
+
+test "zoxide lines keep spaces in paths" {
+    let v = parse_visit("0000000010\t0000001.50\t/a b")
+    let .Some(got) = v else { assert false; return }
+    assert got.path == "/a b" && got.rank == 1.5 && got.last == 10
+    assert parse_visit("nonsense") is .None
+}
+
+test "git status with a rename and a path with spaces" {
+    let s = parse_status("# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -1\0# stash 3\x001 .M N... 100644 100644 100644 a b my file\x002 R. N... 100644 100644 100644 a b R100 new\0old\0? extra\0")
+    assert s.head == "main" && s.upstream == "origin/main" && s.stashes == "3"
+    assert [c.path.clone() for c in s.changes] == ["my file", "new", "extra"]
+    assert s.changes[0].code == " M" && s.changes[1].orig == "old" && s.changes[2].code == "??"
+    assert summary(s) == "main ●3 ↑2 ↓1"
+}
+
+test "slugs of GitHub remotes" {
+    assert slug_from_url("git@github.com:Owner/Name.git\n") == "owner/name"
+    assert slug_from_url("https://github.com/owner/name/") == "owner/name"
+    assert slug_from_url("https://user@github.com/owner/name") == "owner/name"
+    assert slug_from_url("git@github-work:owner/name") == "owner/name"
+    assert slug_from_url("https://example.com/owner/name") == ""
+}
+
+test "quoting for the shell and SQLite" {
+    assert quoted("it's") == "'it'\\''s'"
+    assert sql_text("it's") == "'it''s'"
+}
+
+test "what counts as typed in a session" {
+    assert typed("<task-notification>x") is .Nothing
+    let .Prompt(p) = typed("<command-name>/loop</command-name><command-args>5m</command-args>") else { assert false; return }
+    assert p == "/loop 5m"
+    let user = std.json.Cursor.new(r#"{"type":"user","message":{"content":[{"type":"text","text":"hi"}]}}"#)
+    let .Prompt(q) = said("claude", user) else { assert false; return }
+    assert q == "hi"
+    let result = std.json.Cursor.new(r#"{"type":"user","toolUseResult":{},"message":{"content":"x"}}"#)
+    assert said("claude", result) is .Nothing
 }

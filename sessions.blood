@@ -1,0 +1,283 @@
+/// Claude Code and Codex sessions, read from their transcript files.
+///
+/// Transcripts grow to tens of megabytes, so browsing reads only a piece of the start and end
+/// of a file. Only `transcript` reads all of one.
+namespace bpm
+
+/// How far into a file to look for the directory and first prompt.
+const HEAD: u64 = 262144
+/// How much of the end to read for the latest title.
+const TAIL: u64 = 65536
+/// How much of the end to read for the prompts of one session.
+const DETAIL: u64 = 1048576
+
+pub enum Said { Prompt(str), Reply(str), Nothing }
+
+fn at(c: std.json.Cursor, keys: [str]) -> Option<std.json.Cursor> {
+    if keys.len() == 0 { return .Some(c) }
+    match c.opt_field(keys[0]) ?? .None {
+        .Some(next) => at(next, keys[1..keys.len()])
+        .None => .None
+    }
+}
+
+/// The string at `keys`, or "" when there is none.
+pub fn text_at(c: std.json.Cursor, keys: [str]) -> str {
+    let .Some(v) = at(c, keys) else { return "" }
+    v.as_str() ?? ""
+}
+
+/// The text blocks of a message's content, which may also be a plain string.
+fn content_text(c: std.json.Cursor) -> str {
+    let whole: Option<str> = try c.as_str()
+    if whole is .Some(s) { return s.clone() }
+    let parts: Vec<str> = []
+    let walk = c
+    loop {
+        let next = walk.next_elem() ?? .None
+        let .Some(block) = next else { break }
+        let text = text_at(block, ["text"])
+        if std.text.ascii_lower_str(text_at(block, ["type"])) != "text" || text.is_empty() { continue }
+        // Context added beside what was typed.
+        if !text.starts_with("<system-reminder>") { parts.push(text) }
+    }
+    std.text.join(parts, "\n")
+}
+
+fn between(text: str, tag: str) -> str {
+    let open = "<$tag>"
+    let start = text.find(open) ?? std.u64.MAX
+    if start == std.u64.MAX { return "" }
+    let from = start + open.len()
+    let end = text.find_from("</$tag>", from) ?? std.u64.MAX
+    if end == std.u64.MAX { "" } else { text[from..end].trim().clone() }
+}
+
+/// What the user typed, or `Nothing` for text that a program put in their place.
+pub fn typed(raw: str) -> Said {
+    let text = raw.trim().clone()
+    if text.starts_with("<command-") {
+        // A slash command; without arguments it says nothing about the session.
+        let args = between(text, "command-args")
+        let name = between(text, "command-name")
+        return if args.is_empty() || name.is_empty() { .Nothing } else { .Prompt("$name $args") }
+    }
+    if text.starts_with("<bash-input>") { return .Prompt("! ${between(text, "bash-input")}") }
+    let injected = ["<bash-stdout>", "<bash-stderr>", "<local-command-", "<task-notification>", "<system-reminder>", "<send_user_message_question_reply", "[Request interrupted"]
+    for p in injected {
+        if text.starts_with(p) { return .Nothing }
+    }
+    if text.is_empty() { .Nothing } else { .Prompt(text) }
+}
+
+fn reply(text: str) -> Said { if text.trim().is_empty() { .Nothing } else { .Reply(text.clone()) } }
+
+fn claude_said(r: std.json.Cursor) -> Said {
+    for flag in ["isMeta", "isSidechain", "isCompactSummary"] {
+        if r.bool_or(flag, false) ?? false { return .Nothing }
+    }
+    let .Some(content) = at(r, ["message", "content"]) else { return .Nothing }
+    match text_at(r, ["type"]) {
+        "user" => {
+            // Tool results and notifications are also sent as the user.
+            let origin = text_at(r, ["origin", "kind"])
+            if (!origin.is_empty() && origin != "human") || at(r, ["toolUseResult"]) is .Some(_) { return .Nothing }
+            typed(content_text(content))
+        }
+        "assistant" => reply(content_text(content))
+        _ => .Nothing
+    }
+}
+
+fn codex_said(r: std.json.Cursor) -> Said {
+    if text_at(r, ["type"]) != "event_msg" { return .Nothing }
+    match text_at(r, ["payload", "type"]) {
+        "item_completed" => {
+            let .Some(content) = at(r, ["payload", "item", "content"]) else { return .Nothing }
+            match text_at(r, ["payload", "item", "type"]) {
+                "UserMessage" => typed(content_text(content))
+                "AgentMessage" => reply(content_text(content))
+                _ => .Nothing
+            }
+        }
+        // As older versions wrote them.
+        "user_message" => typed(text_at(r, ["payload", "message"]))
+        "agent_message" => reply(text_at(r, ["payload", "message"]))
+        _ => .Nothing
+    }
+}
+
+pub fn said(tool: str, r: std.json.Cursor) -> Said { if tool == "claude" { claude_said(r) } else { codex_said(r) } }
+
+/// `len` bytes of a file from `from`, as text; less at its end, "" if it can't be read.
+fn stretch(path: str, from: u64, len: u64) -> str needs { std.sys.Fs } {
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open(path, .Read)
+    let .Some(fd) = move opened else { return "" }
+    let into = std.bytes.Bytes.with_capacity(len)
+    let done: u64 = 0
+    while done < len {
+        let n = std.sys.Fs.read_at(fd, from + done, len - done, mut into) ?? 0
+        if n == 0 { break }
+        done += n
+    }
+    std.sys.Fs.close_quiet(move fd)
+    std.text.from_utf8_lossy(into.view_of())
+}
+
+/// Codex keeps the names of its threads apart from their transcripts.
+fn codex_titles(codex: str) -> Map<str, str> needs { std.sys.Fs } {
+    let titles: Map<str, str> = Map.new()
+    for l in (std.sys.Fs.read_text("$codex/session_index.jsonl") ?? "").lines() {
+        let r = std.json.Cursor.new(l)
+        let id = text_at(r, ["id"])
+        let name = text_at(r, ["thread_name"])
+        if !id.is_empty() && !name.is_empty() { titles.insert(id, name) }
+    }
+    titles
+}
+
+/// What the list shows of one transcript; `None` for one not worth listing.
+fn summarize(tool: str, path: str, titles: Map<str, str>, home: str) -> Option<Item> needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(st) = stat else { return .None }
+    let id = basename(path).replace(".jsonl", "")
+    let dir = ""
+    let branch = ""
+    let prompt = ""
+    for l in stretch(path, 0, HEAD).lines() {
+        let r = std.json.Cursor.new(l)
+        if tool == "claude" {
+            if dir.is_empty() { dir = text_at(r, ["cwd"]) }
+            if branch.is_empty() { branch = text_at(r, ["gitBranch"]) }
+        } else if text_at(r, ["type"]) == "session_meta" {
+            // Subagents, such as automatic reviews, aren't sessions of ours.
+            let source = text_at(r, ["payload", "thread_source"])
+            let nested = at(r, ["payload", "source"])
+            let from_agent = if nested is .Some(n) { (n.kind() ?? .Null) is .Object } else { false }
+            if (!source.is_empty() && source != "user") || from_agent { return .None }
+            id = text_at(r, ["payload", "id"])
+            dir = text_at(r, ["payload", "cwd"])
+            branch = text_at(r, ["payload", "git", "branch"])
+        }
+        if said(tool, r) is .Prompt(p) { prompt = p.clone() }
+        if !prompt.is_empty() && !dir.is_empty() { break }
+    }
+    let title = ""
+    if tool == "claude" {
+        // Titles are written again as the session goes on.
+        let custom = ""
+        for l in stretch(path, if st.len > TAIL { st.len - TAIL } else { 0 }, TAIL).lines() {
+            let r = std.json.Cursor.new(l)
+            let c = text_at(r, ["customTitle"])
+            let g = text_at(r, ["aiTitle"])
+            if !c.is_empty() { custom = c }
+            if !g.is_empty() { title = g }
+        }
+        if !custom.is_empty() { title = custom }
+    } else { title = titles.lookup(id) ?? "" }
+    if title.is_empty() { title = prompt }
+    if title.is_empty() || dir.is_empty() || id.is_empty() { return .None }
+    let shown = first_line(title, 120)
+    .Some(Item {
+        kind: .Session
+        id
+        name: basename(dir)
+        note: shown.clone()
+        // The directory comes first, so that `^~/path` narrows to it.
+        filter: "${tilde(dir, home)} $tool $shown"
+        dir: dir.clone()
+        number: branch
+        updated: st.modified.ns.to_u64() / 1000000000
+        extra: tool.clone()
+        code: path.clone()
+    })
+}
+
+/// `.jsonl` files at between `least` and `most` directories below `dir`.
+fn transcripts(dir: str, least: u64, most: u64, mut found: Vec<str>) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let path = "$dir/${e.name}"
+        if e.kind is .Dir {
+            if most > 0 { transcripts(path, if least > 0 { least - 1 } else { 0 }, most - 1, mut found) }
+        } else if least == 0 && e.name.ends_with(".jsonl") { found.push(path) }
+    }
+}
+
+/// Every session, the latest first.
+pub fn list_sessions(c: Config) -> Vec<Item> needs { std.sys.Fs } {
+    let home = c.home.clone()
+    let codex = c.codex_dir.clone()
+    let titles = codex_titles(codex)
+    let items: Vec<Item> = []
+    let files: Vec<str> = []
+    // Deeper files belong to subagents.
+    transcripts("${c.claude_dir}/projects", 1, 1, mut files)
+    for f in files {
+        if summarize("claude", f, titles, home) is .Some(i) { items.push(i.clone()) }
+    }
+    files.clear()
+    transcripts("$codex/sessions", 0, 3, mut files)
+    for f in files {
+        if summarize("codex", f, titles, home) is .Some(i) { items.push(i.clone()) }
+    }
+    items.sort_by() { a, b => b.updated.cmp(a.updated) }
+    items
+}
+
+/// The recent prompts and last reply of one session.
+pub fn session_lines(tool: str, path: str) -> Vec<Line> needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(st) = stat else { return [line("cannot read $path", .Bad)] }
+    let first = ""
+    if st.len > DETAIL {
+        for l in stretch(path, 0, HEAD).lines() {
+            if said(tool, std.json.Cursor.new(l)) is .Prompt(p) {
+                first = first_line(p, 200)
+                break
+            }
+        }
+    }
+    let prompts: Vec<str> = []
+    let last = ""
+    for l in stretch(path, if st.len > DETAIL { st.len - DETAIL } else { 0 }, DETAIL).lines() {
+        match said(tool, std.json.Cursor.new(l)) {
+            .Prompt(p) => prompts.push(first_line(p, 200))
+            .Reply(r) => last = clip(r, 4000)
+            .Nothing => {}
+        }
+    }
+    let skip = if prompts.len() > 30 { prompts.len() - 30 } else { 0 }
+    if first.is_empty() && skip > 0 { first = prompts[0].clone() }
+    // The two stretches read can overlap.
+    if skip < prompts.len() && first == prompts[skip] { first = "" }
+    let out: Vec<Line> = [line("PROMPTS", .Accent)]
+    if !first.is_empty() {
+        out.push(line("› $first", .Plain))
+        out.push(line("…", .Dim))
+    }
+    for i in skip..prompts.len() { out.push(line("› ${prompts[i]}", .Plain)) }
+    if !last.is_empty() {
+        out.push(line("", .Plain))
+        out.push(line("LAST REPLY", .Accent))
+        for l in last.lines() { out.push(line(l, .Plain)) }
+    }
+    out
+}
+
+/// Everything said in a session, prompts marked with `>`.
+pub fn transcript(tool: str, path: str) -> str needs { std.sys.Fs } {
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(st) = stat else { return "" }
+    let out = std.bytes.Bytes.new()
+    for l in stretch(path, 0, st.len).lines() {
+        match said(tool, std.json.Cursor.new(l)) {
+            .Prompt(p) => {
+                for part in p.lines() { out.push_str("> $part\n") }
+                out.push_str("\n")
+            }
+            .Reply(r) => out.push_str("${r.trim()}\n\n")
+            .Nothing => {}
+        }
+    }
+    out.to_str() ?? ""
+}

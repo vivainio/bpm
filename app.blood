@@ -1,0 +1,848 @@
+/// The window's state and what changes it. Work is asked for with `ask` and comes back through
+/// `apply`, so nothing here waits for a command or reads a file.
+namespace bpm
+
+@derive(Copy, Eq) pub enum Overlay { None, Menu, Pager, Picker, Prompt }
+
+@derive(Copy, Eq) pub enum Act {
+    // Directories
+    Terminal, Finder, Yazi, LazyGit
+    Claude, ClaudeSpace, ClaudeTab, ClaudeTask, Codex, CodexSpace, CodexTab, CodexTask
+    Workspace, Pull, PrInBrowser, PrsAll, PrsMine, FindFile, SessionsHere, Pin, CopyPath
+    // Branches
+    Log, LogPatches, Switch, SwitchClaude, CopyBranch
+    // Files
+    Diff, ViewFile, EditFile, OpenFile, CopyFile
+    // GitHub and Jira
+    ShowPulls, ShowClone, Clone, CloneClaude, Browser, PullsInBrowser, Checkout, PrDiff, PrRead, CopyUrl
+    // Sessions
+    Resume, ResumeHerdr, ReadTranscript, CopyId
+    // Everything
+    ReadBody, SortUpdated, SortProject, SortState, Forks, Reload
+}
+
+pub fn Act.label(a: Act) -> str {
+    match a {
+        .Terminal => "Open in terminal"
+        .Finder => "Show in Finder"
+        .Yazi => "Browse files with yazi"
+        .LazyGit => "Open LazyGit"
+        .Claude => "Claude in a terminal"
+        .ClaudeSpace => "Claude in a new Herdr space"
+        .ClaudeTab => "Claude in a new tab of the current Herdr space"
+        .ClaudeTask => "Claude in the background, with a task…"
+        .Codex => "Codex in a terminal"
+        .CodexSpace => "Codex in a new Herdr space"
+        .CodexTab => "Codex in a new tab of the current Herdr space"
+        .CodexTask => "Codex in the background, with a task…"
+        .Workspace => "Switch to its Herdr space, or make one"
+        .Pull => "git pull"
+        .PrInBrowser => "Open this branch's pull request in browser"
+        .PrsAll => "Show open pull requests"
+        .PrsMine => "Show my open pull requests"
+        .FindFile => "Find a file…"
+        .SessionsHere => "AI sessions here"
+        .Pin => "Pin or unpin"
+        .CopyPath => "Copy path"
+        .Log => "Show log"
+        .LogPatches => "Show log with patches"
+        .Switch => "Switch to branch"
+        .SwitchClaude => "Switch, then Claude in a new Herdr space"
+        .CopyBranch => "Copy branch name"
+        .Diff => "Show diff"
+        .ViewFile => "View file"
+        .EditFile => "Edit in a terminal"
+        .OpenFile => "Open with the default app"
+        .CopyFile => "Copy file path"
+        .ShowPulls => "Load open pull requests"
+        .ShowClone => "Show the clone in Dirs"
+        .Clone => "Clone"
+        .CloneClaude => "Clone, then Claude in a new Herdr space"
+        .Browser => "Open in browser"
+        .PullsInBrowser => "Open pull requests in browser"
+        .Checkout => "Check out (cloning first if needed)"
+        .PrDiff => "Show diff"
+        .PrRead => "Read with comments"
+        .CopyUrl => "Copy URL"
+        .Resume => "Resume in a terminal"
+        .ResumeHerdr => "Resume in a Herdr tab"
+        .ReadTranscript => "Read the transcript"
+        .CopyId => "Copy session id"
+        .ReadBody => "Read in full"
+        .SortUpdated => "Sort by last updated"
+        .SortProject => "Sort by project"
+        .SortState => "Sort by state"
+        .Forks => "Show or hide forks"
+        .Reload => "Reload"
+    }
+}
+
+/// What can be done with an item.
+pub fn actions(i: Item) -> Vec<Act> {
+    match i.kind {
+        .Dir => {
+            let acts: Vec<Act> = [.Terminal, .FindFile, .Finder, .Yazi, .Workspace, .Claude, .ClaudeSpace, .ClaudeTab, .ClaudeTask, .Codex, .CodexSpace, .CodexTab, .CodexTask]
+            if i.cloned {
+                for a in [Act.LazyGit, .Pull, .PrsAll, .PrsMine, .PrInBrowser] { acts.push(a) }
+            }
+            for a in [Act.SessionsHere, .Pin, .CopyPath] { acts.push(a) }
+            acts
+        }
+        .Branch => [.Log, .LogPatches, .Switch, .SwitchClaude, .CopyBranch]
+        .File => if i.code.is_empty() { [.ViewFile, .EditFile, .OpenFile, .CopyFile] } else { [.Diff, .ViewFile, .EditFile, .OpenFile, .CopyFile] }
+        .Repo => if i.cloned { [.ShowPulls, .ShowClone, .FindFile, .Terminal, .Browser, .PullsInBrowser, .Forks, .CopyUrl] } else { [.ShowPulls, .Clone, .CloneClaude, .Browser, .PullsInBrowser, .Forks, .CopyUrl] }
+        .Pr => [.Browser, .PrRead, .PrDiff, .Checkout, .CopyUrl]
+        .Session => [.ReadTranscript, .Resume, .ResumeHerdr, .ShowClone, .CopyId]
+        .Job => [.ReadBody, .Terminal]
+        .Issue => [.ReadBody, .Browser, .Pin, .SortUpdated, .SortProject, .SortState, .CopyUrl]
+    }
+}
+
+pub enum Msg {
+    Poll
+    Show(Tab)
+    Filter(str)
+    LinkFilter(str)
+    Select(u64)
+    SelectLink(u64)
+    OpenLink(u64)
+    MenuAt(u64)
+    MenuAtLink(u64)
+    Up
+    Down
+    LinkUp
+    LinkDown
+    Enter
+    LinkEnter
+    Escape
+    Menu
+    Pick(u64)
+    PickAct(u64)
+    Typed(str)
+    Do(Act)
+    Size { h: f32 }
+}
+
+pub struct Listing {
+    pub items: Vec<Item> = []
+    /// Indexes into `items` that match the filter.
+    pub shown: Vec<u64> = []
+    /// Index into `shown`.
+    pub sel: u64 = 0
+    pub filter: str = ""
+    pub note: str = ""
+    pub loaded: bool = false
+}
+
+pub struct Ask { pub job: Job, pub urgent: bool }
+
+pub struct State {
+    pub cfg: Config
+    pub now: u64
+    pub tab: Tab = .Dirs
+    pub lists: Vec<Listing>
+    /// Lines about items, by item id.
+    pub details: Map<str, Vec<Line>>
+    /// Details asked for and not yet back.
+    pub asked: Set<str>
+    /// The branch and changes of repositories, by directory.
+    pub marks: Map<str, str>
+    /// Clones by lowercased `owner/name`.
+    pub clones: Map<str, str>
+    pub spaces: Vec<Item> = []
+    pub queue: Vec<Ask> = []
+    pub pending: u64 = 0
+    pub message: str = ""
+    pub forks: bool = false
+    pub all_repos: Vec<Item> = []
+    pub all_issues: Vec<Item> = []
+    pub issue_sort: str = "updated"
+    pub issue_pins: Vec<str> = []
+    /// The directory the pull request view is limited to, or "".
+    pub pr_root: str = ""
+    pub pr_mine: bool = false
+    /// Selects this directory once it is listed.
+    pub want_dir: str = ""
+    pub link: u64 = 0
+    pub link_filter: str = ""
+    pub overlay: Overlay = .None
+    pub target: Option<Item> = .None
+    pub menu: Vec<Act> = []
+    pub menu_sel: u64 = 0
+    pub page_title: str = ""
+    pub page: Vec<Line> = []
+    pub files: Vec<str> = []
+    pub files_dir: str = ""
+    pub files_shown: Vec<u64> = []
+    pub files_sel: u64 = 0
+    pub typed: str = ""
+    pub task_agent: str = ""
+    pub height: f32 = 700.0
+}
+
+pub const TABS: [Tab; 6] = [.Dirs, .Repos, .Prs, .Sessions, .Jobs, .Jira]
+/// Rows drawn at most; filtering reaches the rest.
+pub const ROWS: u64 = 400
+pub const ROW_H: f32 = 28.0
+pub const PAGE_LINES: u64 = 3000
+
+pub fn tab_ix(t: Tab) -> u64 { match t { .Dirs => 0, .Repos => 1, .Prs => 2, .Sessions => 3, .Jobs => 4, .Jira => 5 } }
+
+pub fn State.new(move cfg: Config, now: u64) -> State {
+    let lists: Vec<Listing> = []
+    for _ in 0..6 { lists.push(Listing {}) }
+    State { cfg, now, lists, details: Map.new(), asked: Set.new(), marks: Map.new(), clones: Map.new() }
+}
+
+pub fn ask(mut s: State, move job: Job, urgent: bool) {
+    s.queue.push(Ask { job, urgent })
+    s.pending += 1
+}
+
+pub fn tab_named(name: str) -> Option<Tab> {
+    match name { "dirs" => .Some(.Dirs), "repos" => .Some(.Repos), "prs" => .Some(.Prs), "sessions" => .Some(.Sessions), "jobs" => .Some(.Jobs), "jira" => .Some(.Jira), _ => .None }
+}
+
+pub fn start(mut s: State, view: Tab) {
+    show_tab(mut s, view)
+    ask(mut s, .Clones, false)
+    ask(mut s, .Spaces, false)
+}
+
+pub fn selected(s: State) -> Option<Item> {
+    let ix = tab_ix(s.tab)
+    let at = s.lists[ix].sel
+    if at < s.lists[ix].shown.len() { .Some(s.lists[ix].items[s.lists[ix].shown[at]].clone()) } else { .None }
+}
+
+fn row_count(l: Listing) -> u64 { if l.shown.len() < ROWS { l.shown.len() } else { ROWS } }
+
+fn refilter(mut l: Listing) {
+    l.shown = matching(l.items, l.filter)
+    if l.sel >= row_count(l) { l.sel = if l.shown.is_empty() { 0 } else { row_count(l) - 1 } }
+}
+
+/// Replaces a list, keeping the selected item selected.
+fn set_items(mut l: Listing, move items: Vec<Item>) {
+    let id = if l.sel < l.shown.len() { l.items[l.shown[l.sel]].id.clone() } else { "" }
+    l.items = items
+    refilter(mut l)
+    for i in 0..row_count(l) {
+        if l.items[l.shown[i]].id == id { l.sel = i }
+    }
+}
+
+/// Loads a view the first time it is shown.
+fn show_tab(mut s: State, tab: Tab) {
+    s.tab = tab
+    s.link = 0
+    s.link_filter = ""
+    if !s.lists[tab_ix(tab)].loaded { load(mut s, tab, false) }
+    look(mut s)
+}
+
+fn load(mut s: State, tab: Tab, fresh: bool) {
+    let ix = tab_ix(tab)
+    s.lists[ix].loaded = true
+    if tab != .Jobs { s.lists[ix].note = "loading…" }
+    match tab {
+        .Dirs => ask(mut s, .Dirs, true)
+        .Repos => ask(mut s, .Repos { fresh }, true)
+        .Prs => ask(mut s, .Prs { root: s.pr_root.clone(), mine: s.pr_mine }, true)
+        .Sessions => ask(mut s, .Sessions, true)
+        .Jobs => {}
+        .Jira => ask(mut s, .Jira { sync: fresh }, true)
+    }
+}
+
+/// Asks for the details of the selected item.
+fn look(mut s: State) {
+    let .Some(i) = selected(s) else { return }
+    if s.asked.contains(i.id) { return }
+    let known = s.details.contains(i.id)
+    let job: Job = match i.kind {
+        // Shown from memory while being read again.
+        .Dir => .DirDetail { dir: i.dir.clone() }
+        .Pr if !known => .PrDetail { repo: i.repo.clone(), number: i.number.clone(), url: i.id.clone() }
+        .Session if !known => .SessionDetail { tool: i.extra.clone(), file: i.code.clone(), id: i.id.clone() }
+        _ => return
+    }
+    let _ = s.asked.insert(i.id.clone())
+    ask(mut s, move job, true)
+}
+
+/// Fills in where GitHub items are cloned.
+fn place(mut items: Vec<Item>, s: State) {
+    for i in mut items {
+        let name = basename(i.repo)
+        match s.clones.lookup(std.text.ascii_lower_str(i.repo)) {
+            .Some(dir) => {
+                i.dir = dir
+                i.cloned = true
+            }
+            .None => {
+                i.dir = expected_path(name, s.cfg)
+                i.cloned = false
+            }
+        }
+        // `@name` narrows to a project.
+        let project = project_of(name, s.cfg.projects)
+        if !project.is_empty() && !i.filter.contains(" @$project") { i.filter.push(" @$project") }
+    }
+}
+
+fn show_repos(mut s: State) {
+    let items = [i.clone() for i in s.all_repos if s.forks || !i.fork]
+    place(mut items, s)
+    for i in items {
+        if i.cloned && !s.marks.contains(i.dir) { ask(mut s, .Status { dir: i.dir.clone() }, false) }
+    }
+    set_items(mut s.lists[1], move items)
+}
+
+fn position(pins: Vec<str>, id: str) -> u64 {
+    for i in 0..pins.len() {
+        if pins[i] == id { return i }
+    }
+    std.u64.MAX
+}
+
+fn sort_text(i: Item, by: str) -> str {
+    std.text.ascii_lower_str(match by { "project" => i.extra.clone(), "state" => i.code.clone(), _ => "" })
+}
+
+/// Pinned issues first, in pin order, then the chosen order.
+pub fn order_issues(issues: Vec<Item>, pins: Vec<str>, by: str) -> Vec<Item> {
+    let ranks = [i for i in 0..issues.len()]
+    ranks.sort_by() { a, b =>
+        let pin = position(pins, issues[a].id).cmp(position(pins, issues[b].id))
+        if pin != .Equal { return pin }
+        let value = sort_text(issues[a], by).cmp(sort_text(issues[b], by))
+        if value != .Equal { value } else { a.cmp(b) }
+    }
+    [issues[r].clone() for r in ranks]
+}
+
+fn show_issues(mut s: State) {
+    let items = order_issues(s.all_issues, s.issue_pins, s.issue_sort)
+    for i in mut items { if position(s.issue_pins, i.id) != std.u64.MAX { i.cloned = true } }
+    set_items(mut s.lists[5], move items)
+}
+
+fn show_dirs(mut s: State, move items: Vec<Item>) {
+    for i in items {
+        if i.cloned { ask(mut s, .Status { dir: i.dir.clone() }, false) }
+    }
+    set_items(mut s.lists[0], move items)
+    if !s.want_dir.is_empty() {
+        for i in 0..row_count(s.lists[0]) {
+            if s.lists[0].items[s.lists[0].shown[i]].dir == s.want_dir { s.lists[0].sel = i }
+        }
+        s.want_dir = ""
+    }
+}
+
+/// Takes in the result of a job.
+pub fn apply(mut s: State, move a: Answer) {
+    if s.pending > 0 { s.pending -= 1 }
+    let problem = a.problem.clone()
+    if !problem.is_empty() { s.message = problem.clone() }
+    let note = if problem.is_empty() { "" } else { "failed" }
+    match a.job {
+        .Dirs | .Pin { .. } => {
+            s.lists[0].note = note
+            show_dirs(mut s, a.items.clone())
+            look(mut s)
+        }
+        .Clones => {
+            s.clones.clear()
+            for i in a.items {
+                // Prefer the expected place when there are several.
+                let slug = i.repo.clone()
+                if !s.clones.contains(slug) || i.dir == expected_path(basename(slug), s.cfg) { s.clones.insert(slug, i.dir.clone()) }
+            }
+            show_repos(mut s)
+            let prs = [i.clone() for i in s.lists[2].items]
+            place_prs(mut prs, s)
+            set_items(mut s.lists[2], move prs)
+        }
+        .Spaces => s.spaces = a.items.clone()
+        .Repos { .. } => {
+            s.lists[1].note = note
+            s.all_repos = a.items.clone()
+            show_repos(mut s)
+        }
+        .Prs { root, mine } => {
+            // Another list may have been asked for since.
+            if root != s.pr_root || mine != s.pr_mine { return }
+            s.lists[2].note = note
+            let prs = a.items.clone()
+            place_prs(mut prs, s)
+            set_items(mut s.lists[2], move prs)
+            look(mut s)
+        }
+        .Sessions => {
+            s.lists[3].note = note
+            set_items(mut s.lists[3], a.items.clone())
+            look(mut s)
+        }
+        .Jira { .. } => {
+            s.lists[5].note = note
+            if problem.is_empty() { s.all_issues = a.items.clone() }
+            show_issues(mut s)
+        }
+        .Status { dir } => s.marks.insert(dir.clone(), a.text.clone())
+        .DirDetail { dir } => {
+            let _ = s.asked.remove(dir)
+            if !a.text.is_empty() { s.marks.insert(dir.clone(), a.text.clone()) }
+            s.details.insert(dir.clone(), a.lines.clone())
+            look_again(mut s, dir)
+        }
+        .Pulls { repo } => {
+            let _ = s.asked.remove(repo)
+            s.details.insert(repo.clone(), a.lines.clone())
+        }
+        .PrDetail { url, .. } => {
+            let _ = s.asked.remove(url)
+            s.details.insert(url.clone(), a.lines.clone())
+        }
+        .SessionDetail { id, .. } => {
+            let _ = s.asked.remove(id)
+            s.details.insert(id.clone(), a.lines.clone())
+        }
+        .Files { dir } => {
+            if !problem.is_empty() { return }
+            s.message = ""
+            s.files = [l.text.clone() for l in a.lines]
+            s.files_dir = dir.clone()
+            s.typed = ""
+            s.overlay = .Picker
+            pick_files(mut s)
+        }
+        .Page { title, .. } | .Transcript { title, .. } => {
+            if !problem.is_empty() { return }
+            s.message = ""
+            open_page(mut s, title, a.lines.clone())
+        }
+        .Run { id, dir, .. } => {
+            for i in mut s.lists[4].items {
+                if i.id == id {
+                    i.note = if problem.is_empty() { "finished" } else { "failed" }
+                    i.body = if a.text.is_empty() { "No output" } else { a.text.clone() }
+                }
+            }
+            if problem.is_empty() { s.message = "Finished, see Jobs" }
+            if !dir.is_empty() { ask(mut s, .DirDetail { dir: dir.clone() }, true) }
+            ask(mut s, .Clones, false)
+            if s.lists[0].loaded { ask(mut s, .Dirs, false) }
+        }
+        .Herd { .. } => ask(mut s, .Spaces, false)
+        .SavePref { .. } | .Quiet { .. } | .Terminal { .. } => {}
+    }
+}
+
+/// Details of the directory shown may have come back for one that was passed on the way.
+fn look_again(mut s: State, done: str) {
+    if s.tab != .Dirs { return }
+    if selected(s) is .Some(i) {
+        if i.id != done && !s.details.contains(i.id) { look(mut s) }
+    }
+}
+
+fn place_prs(mut items: Vec<Item>, s: State) {
+    place(mut items, s)
+    if s.pr_root.is_empty() { return }
+    for i in mut items {
+        i.dir = s.pr_root.clone()
+        i.cloned = true
+    }
+}
+
+fn open_page(mut s: State, title: str, move lines: Vec<Line>) {
+    s.page_title = title.clone()
+    s.page = lines
+    s.overlay = .Pager
+}
+
+fn pick_files(mut s: State) {
+    s.files_shown = ranked(s.files, s.typed, 200)
+    s.files_sel = 0
+}
+
+/// The lines shown about an item.
+pub fn detail_lines(s: State, i: Item) -> Vec<Line> {
+    let home = s.cfg.home.clone()
+    let out: Vec<Line> = []
+    match i.kind {
+        .Dir => out.push(line(tilde(i.dir, home), .Strong))
+        .Repo => {
+            out.push(line(i.repo, .Strong))
+            if !i.body.is_empty() { out.push(line(i.body, .Plain)) }
+            out.push(line(i.url, .Dim))
+            out.push(if i.cloned { line("cloned in ${tilde(i.dir, home)}", .Good) } else { line("not cloned; would go to ${tilde(i.dir, home)}", .Dim) })
+            out.push(line("", .Plain))
+            if !s.details.contains(i.id) { out.push(line(if s.asked.contains(i.id) { "loading…" } else { "Press Enter to load open pull requests" }, .Dim)) }
+        }
+        .Pr => {
+            out.push(line("${i.repo} #${i.number}", .Strong))
+            out.push(line(i.note, .Plain))
+            out.push(line("${i.extra}  ${i.url}", .Dim))
+        }
+        .Session => {
+            out.push(line(i.note, .Strong))
+            let branch = if i.number.is_empty() { "" } else { " · ${i.number}" }
+            out.push(line("${i.extra} · ${tilde(i.dir, home)}$branch", .Dim))
+            out.push(line("", .Plain))
+        }
+        .Job => {
+            out.push(line(i.name, .Strong))
+            out.push(line(i.note, if i.note == "failed" { .Bad } else { .Dim }))
+            for l in i.body.lines() { out.push(line(l, .Plain)) }
+        }
+        .Issue => {
+            out.push(line("${i.name}  ${i.note}", .Strong))
+            for t in [i.code.clone(), i.number.clone(), i.url.clone()] { if !t.is_empty() { out.push(line(t, .Dim)) } }
+            out.push(line("", .Plain))
+            for l in (if i.body.is_empty() { "No description" } else { i.body.clone() }).lines() { out.push(line(l, .Plain)) }
+        }
+        .Branch | .File => {}
+    }
+    if s.details.lookup(i.id) is .Some(more) {
+        for l in more { out.push(l.clone()) }
+    } else if s.asked.contains(i.id) && i.kind != .Repo { out.push(line("loading…", .Dim)) }
+    if s.link_filter.is_empty() { return out }
+    // Only the lines that can be selected are filtered.
+    let links: Vec<Item> = []
+    for l in out {
+        if l.item is .Some(x) { links.push(x.clone()) }
+    }
+    let keep = matching(links, s.link_filter)
+    let kept: Vec<Line> = []
+    let n: u64 = 0
+    for l in out {
+        if l.item is .None { kept.push(l.clone()) } else {
+            if keep.contains(n) { kept.push(l.clone()) }
+            n += 1
+        }
+    }
+    kept
+}
+
+fn links(s: State) -> Vec<Item> {
+    let .Some(i) = selected(s) else { return [] }
+    let out: Vec<Item> = []
+    for l in detail_lines(s, i) {
+        if l.item is .Some(x) { out.push(x.clone()) }
+    }
+    out
+}
+
+fn copy(mut s: State, text: str, what: str) {
+    // No shell sees the text itself; it is an argument.
+    ask(mut s, .Quiet { argv: ["/bin/sh", "-c", "printf %s \"$$1\" | pbcopy", "sh", text.clone()], cwd: "" }, true)
+    s.message = "Copied $what"
+}
+
+fn job(mut s: State, title: str, move argv: Vec<Vec<str>>, cwd: str, dir: str) {
+    for i in s.lists[4].items {
+        if i.name == title && i.note == "running" {
+            s.message = "$title is already running"
+            return
+        }
+    }
+    let id = "job:${s.lists[4].items.len() + 1}"
+    let items: Vec<Item> = [Item { kind: .Job, id: id.clone(), name: title.clone(), note: "running", filter: title.clone(), dir: dir.clone(), updated: s.now }]
+    for i in s.lists[4].items { items.push(i.clone()) }
+    set_items(mut s.lists[4], move items)
+    s.message = "$title started, see Jobs"
+    ask(mut s, .Run { id, argv, cwd: cwd.clone(), dir: dir.clone() }, true)
+}
+
+fn go_to_dir(mut s: State, dir: str) {
+    s.want_dir = dir.clone()
+    s.lists[0].filter = ""
+    show_tab(mut s, .Dirs)
+    let items = s.lists[0].items.clone()
+    if items.is_empty() { return }
+    set_items(mut s.lists[0], move items)
+    for i in 0..row_count(s.lists[0]) {
+        if s.lists[0].items[s.lists[0].shown[i]].dir == dir {
+            s.lists[0].sel = i
+            s.want_dir = ""
+        }
+    }
+    look(mut s)
+}
+
+fn show_prs(mut s: State, root: str, mine: bool) {
+    s.pr_root = root.clone()
+    s.pr_mine = mine
+    s.lists[2] = Listing {}
+    show_tab(mut s, .Prs)
+}
+
+fn herd_job(op: Herdr, i: Item, agent: str) -> Job {
+    .Herd { op, dir: i.dir.clone(), name: basename(i.dir), argv: [agent.clone()], task: "" }
+}
+
+fn clone_argv(i: Item) -> Vec<str> { ["gh", "repo", "clone", i.repo.clone(), i.dir.clone()] }
+
+fn page(mut s: State, title: str, move argv: Vec<str>, cwd: str, diff: bool) {
+    s.message = "Loading…"
+    ask(mut s, .Page { title: title.clone(), argv, cwd: cwd.clone(), diff }, true)
+}
+
+fn quiet(mut s: State, move argv: Vec<str>, cwd: str) { ask(mut s, .Quiet { argv, cwd: cwd.clone() }, true) }
+
+fn terminal(mut s: State, dir: str, command: str) { ask(mut s, .Terminal { dir: dir.clone(), command: command.clone() }, true) }
+
+/// Resumes a session with the tool that made it.
+fn resume_argv(i: Item) -> Vec<str> { if i.extra == "claude" { ["claude", "--resume", i.id.clone()] } else { ["codex", "resume", i.id.clone()] } }
+
+fn sort_issues(mut s: State, by: str) {
+    s.issue_sort = by.clone()
+    show_issues(mut s)
+    ask(mut s, .SavePref { name: "jira-sort", value: by.clone() }, false)
+}
+
+pub fn act(mut s: State, a: Act, i: Item) {
+    let dir = i.dir.clone()
+    match a {
+        .Terminal => terminal(mut s, dir, "")
+        .Finder => quiet(mut s, ["open", dir], "")
+        .Yazi => terminal(mut s, dir, "yazi")
+        .LazyGit => ask(mut s, herd_job(.LazyGit, i, "lazygit"), true)
+        .Claude => terminal(mut s, dir, "claude")
+        .Codex => terminal(mut s, dir, "codex")
+        .ClaudeSpace => ask(mut s, herd_job(.NewSpace, i, "claude"), true)
+        .CodexSpace => ask(mut s, herd_job(.NewSpace, i, "codex"), true)
+        .ClaudeTab => ask(mut s, herd_job(.NewTab, i, "claude"), true)
+        .CodexTab => ask(mut s, herd_job(.NewTab, i, "codex"), true)
+        .ClaudeTask | .CodexTask => {
+            s.task_agent = if a == .ClaudeTask { "claude" } else { "codex" }
+            s.typed = ""
+            s.target = .Some(i.clone())
+            s.overlay = .Prompt
+        }
+        .Workspace => ask(mut s, herd_job(.Switch, i, "claude"), true)
+        .Pull => job(mut s, "git pull · ${basename(dir)}", [["git", "-C", dir.clone(), "-c", "credential.interactive=false", "-c", "core.editor=false", "pull", "--no-edit"]], dir, dir)
+        .PrInBrowser => quiet(mut s, ["gh", "pr", "view", "--web"], dir)
+        .PrsAll => show_prs(mut s, dir, false)
+        .PrsMine => show_prs(mut s, dir, true)
+        .FindFile => {
+            s.message = "Listing files…"
+            ask(mut s, .Files { dir }, true)
+        }
+        .SessionsHere => {
+            // A space would separate two filter terms.
+            s.lists[3].filter = "^${tilde(dir, s.cfg.home).replace(" ", "\\ ")}"
+            refilter(mut s.lists[3])
+            show_tab(mut s, .Sessions)
+        }
+        .Pin => if i.kind == .Issue {
+            let at = position(s.issue_pins, i.id)
+            if at == std.u64.MAX { s.issue_pins.push(i.id.clone()) } else { s.issue_pins = [p.clone() for p in s.issue_pins if p != i.id] }
+            show_issues(mut s)
+            ask(mut s, .SavePref { name: "jira-pins", value: std.text.join(s.issue_pins, "\n") }, false)
+        } else { ask(mut s, .Pin { path: dir }, true) }
+        .CopyPath => copy(mut s, dir, "path")
+        .Log => page(mut s, "log ${i.extra}", git(dir, ["log", "-n", "200", "--date=short", "--format=%h %ad %an: %s%d", "refs/heads/${i.extra}", "--"]), dir, false)
+        .LogPatches => page(mut s, "log -p ${i.extra}", git(dir, ["log", "-n", "50", "-p", "--no-ext-diff", "refs/heads/${i.extra}", "--"]), dir, true)
+        .Switch => job(mut s, "switch to ${i.extra} · ${basename(dir)}", [["git", "switch", "--no-guess", i.extra.clone()]], dir, dir)
+        .SwitchClaude => job(mut s, "switch to ${i.extra}, claude · ${basename(dir)}", [["git", "switch", "--no-guess", i.extra.clone()], space_argv(dir)], dir, dir)
+        .CopyBranch => copy(mut s, i.extra, "branch name")
+        .Diff => {
+            let argv = if i.code == "??" {
+                if i.extra.ends_with("/") { git(dir, ["ls-files", "--others", "--exclude-standard", "--", i.extra.clone()]) } else { git(dir, ["diff", "--no-ext-diff", "--no-index", "--", "/dev/null", i.extra.clone()]) }
+            } else { git(dir, ["diff", "--no-ext-diff", "HEAD", "--", i.extra.clone()]) }
+            if !i.note.is_empty() { argv.push(i.note.clone()) }
+            page(mut s, "diff ${i.extra}", move argv, dir, true)
+        }
+        .ViewFile => page(mut s, i.extra, ["head", "-c", "1000000", "./${i.extra}"], dir, false)
+        .EditFile => terminal(mut s, dir, "$${VISUAL:-$${EDITOR:-vi}} ${quoted("./${i.extra}")}")
+        .OpenFile => quiet(mut s, ["open", "./${i.extra}"], dir)
+        .CopyFile => copy(mut s, "$dir/${i.extra}", "file path")
+        .ShowPulls => if s.asked.insert(i.id.clone()) { ask(mut s, .Pulls { repo: i.repo.clone() }, true) }
+        .ShowClone => go_to_dir(mut s, dir)
+        .Clone => job(mut s, "clone ${i.repo}", [clone_argv(i)], "", "")
+        .CloneClaude => job(mut s, "clone ${i.repo}, claude", [clone_argv(i), space_argv(dir)], "", "")
+        .Browser => quiet(mut s, ["open", i.url.clone()], "")
+        .PullsInBrowser => quiet(mut s, ["gh", "pr", "list", "--repo", i.repo.clone(), "--web"], "")
+        .Checkout => {
+            let steps: Vec<Vec<str>> = []
+            if !i.cloned { steps.push(clone_argv(i)) }
+            // Run in the clone, which may have just been made.
+            steps.push(["/bin/sh", "-c", "cd -- \"$$1\" && gh pr checkout \"$$2\"", "sh", dir.clone(), i.number.clone()])
+            job(mut s, "check out ${i.repo} #${i.number}", move steps, "", dir)
+        }
+        .PrDiff => page(mut s, "${i.repo} #${i.number}", ["gh", "pr", "diff", i.number.clone(), "--repo", i.repo.clone()], "", true)
+        .PrRead => page(mut s, "${i.repo} #${i.number}", ["gh", "pr", "view", i.number.clone(), "--comments", "--repo", i.repo.clone()], "", false)
+        .CopyUrl => copy(mut s, i.url, "URL")
+        .Resume => terminal(mut s, dir, std.text.join([quoted(w) for w in resume_argv(i)], " "))
+        .ResumeHerdr => ask(mut s, .Herd { op: .Open, dir, name: i.name.clone(), argv: resume_argv(i), task: "" }, true)
+        .ReadTranscript => {
+            s.message = "Reading the transcript…"
+            ask(mut s, .Transcript { title: i.note.clone(), tool: i.extra.clone(), file: i.code.clone() }, true)
+        }
+        .CopyId => copy(mut s, i.id, "session id")
+        .ReadBody => open_page(mut s, "${i.name} ${i.note}", [line(l, .Plain) for l in i.body.lines()])
+        .SortUpdated => sort_issues(mut s, "updated")
+        .SortProject => sort_issues(mut s, "project")
+        .SortState => sort_issues(mut s, "state")
+        .Forks => {
+            s.forks = !s.forks
+            show_repos(mut s)
+        }
+        .Reload => {
+            s.details.clear()
+            load(mut s, s.tab, true)
+            ask(mut s, .Clones, false)
+            ask(mut s, .Spaces, false)
+        }
+    }
+}
+
+fn space_argv(dir: str) -> Vec<str> {
+    ["herdr-app", "do", "space.new", "--name", basename(dir), "--folder", dir.clone(), "--argv", "[\"claude\"]"]
+}
+
+/// What Enter or a double click does.
+fn open_item(mut s: State, i: Item) {
+    match i.kind {
+        .Dir => act(mut s, .FindFile, i)
+        .Repo => act(mut s, .ShowPulls, i)
+        .Pr | .Session => open_menu(mut s, i)
+        .Job | .Issue => act(mut s, .ReadBody, i)
+        .Branch => act(mut s, .Log, i)
+        .File => act(mut s, if i.code.is_empty() { .ViewFile } else { .Diff }, i)
+    }
+}
+
+fn open_menu(mut s: State, i: Item) {
+    s.menu = actions(i)
+    s.menu_sel = 0
+    s.target = .Some(i.clone())
+    s.overlay = .Menu
+}
+
+fn step(at: u64, count: u64, down: bool) -> u64 {
+    if down { if at + 1 < count { at + 1 } else { at } } else if at > 0 { at - 1 } else { 0 }
+}
+
+fn picked_file(s: State) -> Option<Item> {
+    if s.files_sel >= s.files_shown.len() { return .None }
+    let path = s.files[s.files_shown[s.files_sel]].clone()
+    .Some(Item { kind: .File, id: path.clone(), name: path.clone(), dir: s.files_dir.clone(), extra: path })
+}
+
+fn run_menu(mut s: State, at: u64) {
+    let .Some(i) = s.target.clone() else { return }
+    if at >= s.menu.len() { return }
+    let a = s.menu[at]
+    s.overlay = .None
+    act(mut s, a, i)
+}
+
+fn move_by(mut s: State, down: bool) {
+    match s.overlay {
+        .Menu => s.menu_sel = step(s.menu_sel, s.menu.len(), down)
+        .Picker => s.files_sel = step(s.files_sel, s.files_shown.len(), down)
+        .None => {
+            let ix = tab_ix(s.tab)
+            s.lists[ix].sel = step(s.lists[ix].sel, row_count(s.lists[ix]), down)
+            s.link = 0
+            look(mut s)
+        }
+        .Pager | .Prompt => {}
+    }
+}
+
+pub fn update(mut s: State, move msg: Msg) {
+    let ix = tab_ix(s.tab)
+    match move msg {
+        .Poll => {}
+        .Size { h } => s.height = h
+        .Show(tab) => {
+            // The tab itself always leads back to your own pull requests.
+            if tab == .Prs && !s.pr_root.is_empty() { show_prs(mut s, "", false) } else { show_tab(mut s, tab) }
+        }
+        .Filter(text) => {
+            s.lists[ix].filter = text
+            s.lists[ix].sel = 0
+            refilter(mut s.lists[ix])
+            look(mut s)
+        }
+        .LinkFilter(text) => {
+            s.link_filter = text
+            s.link = 0
+        }
+        .Select(i) => {
+            let again = s.lists[ix].sel == i
+            s.lists[ix].sel = i
+            if !again { s.link = 0 }
+            look(mut s)
+        }
+        .SelectLink(i) => s.link = i
+        .OpenLink(n) => {
+            s.link = n
+            let all = links(s)
+            if n < all.len() { open_item(mut s, all[n]) }
+        }
+        .MenuAt(i) => {
+            s.lists[ix].sel = i
+            look(mut s)
+            if selected(s) is .Some(item) { open_menu(mut s, item) }
+        }
+        .MenuAtLink(n) => {
+            s.link = n
+            let all = links(s)
+            if n < all.len() { open_menu(mut s, all[n]) }
+        }
+        .Up => move_by(mut s, false)
+        .Down => move_by(mut s, true)
+        .LinkUp => s.link = step(s.link, links(s).len(), false)
+        .LinkDown => s.link = step(s.link, links(s).len(), true)
+        .LinkEnter => {
+            let all = links(s)
+            if s.link < all.len() { open_item(mut s, all[s.link]) }
+        }
+        .Menu => match s.overlay {
+            .None => if selected(s) is .Some(i) { open_menu(mut s, i) }
+            .Picker => if picked_file(s) is .Some(i) { open_menu(mut s, i) }
+            _ => {}
+        }
+        .Enter => match s.overlay {
+            .None => if selected(s) is .Some(i) { open_item(mut s, i) }
+            .Menu => run_menu(mut s, s.menu_sel)
+            .Picker => if picked_file(s) is .Some(i) { act(mut s, .ViewFile, i) }
+            .Prompt => {
+                s.overlay = .None
+                if s.target.clone() is .Some(i) {
+                    ask(mut s, .Herd { op: .Background, dir: i.dir.clone(), name: basename(i.dir), argv: [s.task_agent.clone()], task: s.typed.clone() }, true)
+                    s.message = "Started ${s.task_agent} in the background"
+                }
+            }
+            .Pager => {}
+        }
+        .Escape => if s.overlay != .None { s.overlay = .None } else if !s.message.is_empty() { s.message = "" } else {
+            s.lists[ix].filter = ""
+            s.link_filter = ""
+            refilter(mut s.lists[ix])
+            look(mut s)
+        }
+        .Pick(i) => {
+            s.files_sel = i
+            if picked_file(s) is .Some(f) { act(mut s, .ViewFile, f) }
+        }
+        .PickAct(i) => run_menu(mut s, i)
+        .Typed(text) => {
+            s.typed = text
+            if s.overlay == .Picker { pick_files(mut s) }
+        }
+        .Do(a) => if a == .Reload || a == .Forks {
+            act(mut s, a, Item { kind: .Dir, id: "", name: "" })
+        } else if selected(s) is .Some(i) {
+            if actions(i).contains(a) { act(mut s, a, i) }
+        }
+    }
+}

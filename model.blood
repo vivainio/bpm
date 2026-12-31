@@ -1,0 +1,106 @@
+/// The types every view shares: a list of items, and lines about the selected one.
+namespace bpm
+
+@derive(Copy, Eq) pub enum Tab { Dirs, Repos, Prs, Sessions, Jobs, Jira }
+
+@derive(Copy, Eq) pub enum Kind { Dir, Repo, Pr, Session, Job, Issue, Branch, File }
+
+@derive(Copy, Eq) pub enum Tone { Plain, Strong, Dim, Good, Warn, Bad, Accent }
+
+/// Something in a list, or a selectable line of the detail pane. Fields that a kind has no
+/// use for stay empty.
+pub struct Item {
+    pub kind: Kind
+    pub id: str
+    pub name: str
+    pub note: str = ""
+    /// What the filter is matched against.
+    pub filter: str = ""
+    pub dir: str = ""
+    /// `owner/name` on GitHub.
+    pub repo: str = ""
+    pub number: str = ""
+    pub url: str = ""
+    /// Seconds since 1970, or 0.
+    pub updated: u64 = 0
+    /// A repository root; for GitHub items, one that is cloned.
+    pub cloned: bool = false
+    pub fork: bool = false
+    /// Depends on the kind: a branch, a path, a session's tool, an issue's project.
+    pub extra: str = ""
+    /// Depends on the kind: a change's status code, a session's file, an issue's status.
+    pub code: str = ""
+    /// Text to read in full, such as an issue's description or a job's output.
+    pub body: str = ""
+}
+
+pub struct Line {
+    pub text: str
+    pub tone: Tone = .Plain
+    /// Set when the line can be selected.
+    pub item: Option<Item> = .None
+}
+
+pub fn line(text: str, tone: Tone) -> Line { Line { text: text.clone(), tone } }
+
+/// Settings from `~/.config/bpm/config.json`.
+pub struct Config {
+    pub home: str
+    /// Where terminals open.
+    pub terminal: str = "Terminal"
+    pub repos_root: str
+    pub orgs: Vec<str> = []
+    pub projects: Vec<Project> = []
+    pub jira_db: str
+    // From the environment
+    pub path: str
+    pub data_dir: str
+    pub zoxide_dir: str
+    pub claude_dir: str
+    pub codex_dir: str
+}
+
+/// Repositories whose names start with one of `prefixes` are kept in `repos_root/name`.
+pub struct Project {
+    pub name: str
+    pub prefixes: Vec<str>
+}
+
+@derive(Copy, Eq) pub enum Herdr { Switch, NewSpace, NewTab, Background, Open, LazyGit }
+
+/// Work done off the window's thread.
+pub enum Job {
+    Dirs
+    Clones
+    Spaces
+    Repos { fresh: bool }
+    Prs { root: str, mine: bool }
+    Sessions
+    Jira { sync: bool }
+    Status { dir: str }
+    DirDetail { dir: str }
+    Pulls { repo: str }
+    PrDetail { repo: str, number: str, url: str }
+    SessionDetail { tool: str, file: str, id: str }
+    Files { dir: str }
+    /// Show a command's output.
+    Page { title: str, argv: Vec<str>, cwd: str, diff: bool }
+    Transcript { title: str, tool: str, file: str }
+    Pin { path: str }
+    SavePref { name: str, value: str }
+    /// A command listed in the jobs view. `dir` is read again afterwards.
+    Run { id: str, argv: Vec<Vec<str>>, cwd: str, dir: str }
+    /// Something with no output worth showing, such as opening a browser.
+    Quiet { argv: Vec<str>, cwd: str }
+    Terminal { dir: str, command: str }
+    Herd { op: Herdr, dir: str, name: str, argv: Vec<str>, task: str }
+}
+
+pub struct Answer {
+    pub job: Job
+    /// Empty when the job succeeded.
+    pub problem: str = ""
+    pub items: Vec<Item> = []
+    pub lines: Vec<Line> = []
+    pub text: str = ""
+}

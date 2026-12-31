@@ -1,0 +1,261 @@
+/// Draws the state. Every click and key becomes a `Msg`.
+namespace bpm
+
+const MARGIN: f32 = 12.0
+/// Room for the window's own buttons, which lie over the content.
+const LIGHTS: f32 = 64.0
+
+struct Look {
+    plain: ui.StyleId, strong: ui.StyleId, dim: ui.StyleId, good: ui.StyleId, warn: ui.StyleId, bad: ui.StyleId, accent: ui.StyleId
+    mono: ui.StyleId
+    one_line: ui.StyleId
+    row: ui.StyleId, picked: ui.StyleId, link: ui.StyleId, link_picked: ui.StyleId
+    ink: [ui.StyleId; 7]
+}
+
+fn text_style(mut v: ui.View<Msg>, color: ui.Color, face: u8, size: f32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font { face, size_pt: size, explicit_face: face != 0 } })
+}
+
+fn look_of(mut v: ui.View<Msg>) -> Look {
+    let t = ui.Theme.dark()
+    let good = ui.Color.from_rgb(0x4ade80, 1.0)
+    let warn = ui.Color.from_rgb(0xfacc15, 1.0)
+    let bad = ui.Color.from_rgb(0xf87171, 1.0)
+    let accent = ui.Color.from_rgb(0x7dd3fc, 1.0)
+    let hover = ui.Color.over_srgb(t.bg, t.text, 0.06)
+    let on = ui.Color.over_srgb(t.bg, t.text, 0.14)
+    let row = ui.Style { pad: ui.Insets.xy(8.0, 4.0), radius: 6.0, clip_children: true, hover_bg: .Some(hover) }
+    let link = ui.Style { pad: ui.Insets.xy(4.0, 1.0), radius: 4.0, hover_bg: .Some(hover) }
+    let m = ui.FACE_MONO
+    let ink: [ui.StyleId; 7] = [
+        text_style(mut v, t.text, m, 12.0), text_style(mut v, t.text, m, 12.0), text_style(mut v, t.muted, m, 12.0)
+        text_style(mut v, good, m, 12.0), text_style(mut v, warn, m, 12.0), text_style(mut v, bad, m, 12.0), text_style(mut v, accent, m, 12.0)
+    ]
+    Look {
+        plain: text_style(mut v, t.text, 0, 13.0), strong: text_style(mut v, t.text, 0, 15.0), dim: text_style(mut v, t.muted, 0, 13.0)
+        good: text_style(mut v, good, 0, 13.0), warn: text_style(mut v, warn, 0, 13.0), bad: text_style(mut v, bad, 0, 13.0), accent: text_style(mut v, accent, 0, 13.0)
+        mono: ink[0]
+        one_line: v.style(ui.Style { clip_children: true })
+        row: v.style(row), picked: v.style(ui.Style { bg: .Some(on), hover_bg: .Some(on), ..row })
+        link: v.style(link), link_picked: v.style(ui.Style { bg: .Some(on), hover_bg: .Some(on), ..link })
+        ink
+    }
+}
+
+fn tone_style(k: Look, t: Tone) -> ui.StyleId {
+    match t { .Plain => k.plain, .Strong => k.strong, .Dim => k.dim, .Good => k.good, .Warn => k.warn, .Bad => k.bad, .Accent => k.accent }
+}
+
+fn tone_ink(k: Look, t: Tone) -> ui.StyleId {
+    match t { .Plain => k.ink[0], .Strong => k.ink[1], .Dim => k.ink[2], .Good => k.ink[3], .Warn => k.ink[4], .Bad => k.ink[5], .Accent => k.ink[6] }
+}
+
+/// The keys of every screen; what they do depends on the overlay.
+fn keys(mut v: ui.View<Msg>) {
+    v.key(.Up, ui.Mods {}, .Up)
+    v.key(.Down, ui.Mods {}, .Down)
+    v.key(.Enter, ui.Mods {}, .Enter)
+    v.key(.Escape, ui.Mods {}, .Escape)
+    v.key(.Up, ui.Mods { opt: true }, .LinkUp)
+    v.key(.Down, ui.Mods { opt: true }, .LinkDown)
+    v.key(.Enter, ui.Mods { opt: true }, .LinkEnter)
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Char { ch: 'k' }, cmd, .Menu)
+    v.key(.Char { ch: 'r' }, cmd, .Do(.Reload))
+    v.key(.Char { ch: 'p' }, cmd, .Do(.Pin))
+    v.key(.Char { ch: 'f' }, cmd, .Do(.FindFile))
+    v.key(.Char { ch: 't' }, cmd, .Do(.Terminal))
+    v.key(.Char { ch: 'g' }, cmd, .Do(.Forks))
+    for i in 0..TABS.len() { v.key(.Char { ch: 49 + i.to_u32() }, cmd, .Show(TABS[i])) }
+}
+
+/// A focused text field keeps the arrows for its caret, unless they are bound to it.
+fn field_keys(mut v: ui.View<Msg>) {
+    v.on_key(.Up, ui.Mods {}, .Up)
+    v.on_key(.Down, ui.Mods {}, .Down)
+    v.on_key(.Up, ui.Mods { opt: true }, .LinkUp)
+    v.on_key(.Down, ui.Mods { opt: true }, .LinkDown)
+}
+
+fn is_marked(s: State, i: Item) -> bool {
+    match i.kind {
+        .Dir => i.extra == "pinned"
+        .Issue => i.cloned
+        _ => false
+    }
+}
+
+fn in_space(s: State, i: Item) -> bool {
+    if i.kind != .Dir { return false }
+    for sp in s.spaces {
+        if sp.dir == i.dir || sp.name == i.name { return true }
+    }
+    false
+}
+
+/// The right end of a row: branch and changes, a status, an age.
+fn row_end(s: State, i: Item) -> str {
+    let mark = if i.cloned && (i.kind == .Dir || i.kind == .Repo) { s.marks.lookup(i.dir) ?? "" } else { "" }
+    let when = age(i.updated, s.now)
+    match i.kind {
+        .Repo => if i.cloned { "✓ $mark  $when" } else { when }
+        .Issue => i.code.clone()
+        .Dir => mark
+        _ => when
+    }
+}
+
+fn draw_list(s: State, k: Look, mut v: ui.View<Msg>) {
+    let ix = tab_ix(s.tab)
+    let count = if s.lists[ix].shown.len() < ROWS { s.lists[ix].shown.len() } else { ROWS }
+    v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+        for n in 0..count {
+            let at = s.lists[ix].shown[n]
+            let i = s.lists[ix].items[at].clone()
+            v.row_ix(n, ui.Box { style: if n == s.lists[ix].sel { k.picked } else { k.row }, h: .Fixed(ROW_H), gap: 8.0, align: .Center }) { mut v =>
+                v.on_click(.Select(n))
+                v.on_right_click(.MenuAt(n))
+                if is_marked(s, i) { v.text("pin", "★", k.warn) }
+                v.text("name", i.name, k.plain)
+                v.col("note", ui.Box { style: k.one_line, h: .Fixed(16.0) }) { mut v => v.text("t", clip(i.note, 90), k.dim) }
+                if in_space(s, i) { v.text("space", "workspace", k.accent) }
+                v.text("end", row_end(s, i), if i.kind == .Dir || i.kind == .Repo { k.warn } else { k.dim })
+            }
+        }
+        if count < s.lists[ix].shown.len() { v.text("more", "${s.lists[ix].shown.len() - count} more; type to narrow the list", k.dim) }
+    }
+}
+
+fn draw_detail(s: State, k: Look, mut v: ui.View<Msg>) {
+    let .Some(i) = selected(s) else { return }
+    v.row("buttons", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        v.button("menu", "Actions ⌘K", .Menu)
+        if i.kind == .Dir {
+            v.button("files", "Find file ⌘F", .Do(.FindFile))
+            v.button("term", "Terminal ⌘T", .Do(.Terminal))
+            v.button("pin", "Pin ⌘P", .Do(.Pin))
+        }
+        if i.kind == .Repo { v.button("forks", "Forks ⌘G", .Do(.Forks)) }
+        v.button("reload", "Reload ⌘R", .Do(.Reload))
+    }
+    let lines = detail_lines(s, i)
+    let has_links = !s.link_filter.is_empty()
+    for l in lines { if l.item is .Some(_) { has_links = true } }
+    if has_links {
+        v.field("links", "Filter branches, files and pull requests", s.link_filter, ui.FieldSpec {}) { move t => .LinkFilter(t) }
+        field_keys(mut v)
+    }
+    // A new key starts at the top when another item is selected.
+    v.scroll(i.id, ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+        let n: u64 = 0
+        for at in 0..lines.len() {
+            if at >= PAGE_LINES { break }
+            if lines[at].item is .Some(_) {
+                let here = n
+                n += 1
+                v.row_ix(at, ui.Box { style: if here == s.link { k.link_picked } else { k.link } }) { mut v =>
+                    v.on_click(.OpenLink(here))
+                    v.on_right_click(.MenuAtLink(here))
+                    v.text("t", lines[at].text, tone_ink(k, lines[at].tone))
+                }
+            } else {
+                // An empty line still takes up its height.
+                v.row_ix(at, ui.Box { min_h: 14.0 }) { mut v => v.text("t", lines[at].text, tone_style(k, lines[at].tone)) }
+            }
+        }
+    }
+}
+
+fn tab_label(s: State, t: Tab) -> str {
+    let name = match t { .Dirs => "Dirs", .Repos => "Repos", .Prs => "PRs", .Sessions => "Sessions", .Jobs => "Jobs", .Jira => "Jira" }
+    let note = s.lists[tab_ix(t)].note.clone()
+    if note.is_empty() { name } else { "$name ($note)" }
+}
+
+fn draw_main(s: State, k: Look, mut v: ui.View<Msg>) {
+    let ix = tab_ix(s.tab)
+    let labels = [tab_label(s, t) for t in TABS]
+    v.row("top", ui.Box { gap: 0.0 }) { mut v =>
+        v.spacer("lights", .Fixed(LIGHTS), .Fixed(1.0))
+        ui.kit.tabs(mut v, "tabs", labels.view_of(), ix, .Pill, .Dark) { i => Msg.Show(TABS[i]) }
+    }
+    v.row("panes", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
+        v.col("left", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            if s.tab == .Prs && !s.pr_root.is_empty() {
+                v.text("root", "${if s.pr_mine { "Mine in" } else { "All in" }} ${tilde(s.pr_root, s.cfg.home)}", k.accent)
+            }
+            v.field("filter", "Filter: words, 'exact, ^start, end$$, !not", s.lists[ix].filter, ui.FieldSpec {}) { move t => .Filter(t) }
+            field_keys(mut v)
+            draw_list(s, k, mut v)
+        }
+        v.col("detail", ui.Box { h: .Fill, gap: 8.0 }) { mut v => draw_detail(s, k, mut v) }
+    }
+    v.text("status", if s.message.is_empty() { "↑↓ select   ⏎ open   ⌥↑↓ ⌥⏎ detail lines   ⌘1–6 views   right-click or ⌘K for actions" } else { clip(s.message, 200) }, k.dim)
+}
+
+fn draw_page(s: State, k: Look, mut v: ui.View<Msg>) {
+    v.row("bar", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.spacer("lights", .Fixed(LIGHTS), .Fixed(1.0))
+        v.button("back", "Back (esc)", .Escape)
+        v.text("title", clip(s.page_title, 160), k.strong)
+    }
+    v.scroll("page", ui.Box { h: .Fill }) { mut v =>
+        for i in 0..s.page.len() {
+            if i >= PAGE_LINES { break }
+            v.row_ix(i, ui.Box { min_h: 15.0 }) { mut v => v.text("t", s.page[i].text, tone_ink(k, s.page[i].tone)) }
+        }
+        if s.page.len() > PAGE_LINES { v.text("more", "${s.page.len() - PAGE_LINES} more lines not shown", k.dim) }
+    }
+}
+
+fn draw_picker(s: State, k: Look, mut v: ui.View<Msg>) {
+    v.row("bar", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        v.spacer("lights", .Fixed(LIGHTS), .Fixed(1.0))
+        v.button("back", "Back (esc)", .Escape)
+        v.text("title", "${tilde(s.files_dir, s.cfg.home)}: ${s.files.len()} files", k.strong)
+    }
+    v.field("find", "Find a file", s.typed, ui.FieldSpec {}) { move t => .Typed(t) }
+    field_keys(mut v)
+    v.scroll("files", ui.Box { h: .Fill }) { mut v =>
+        for n in 0..s.files_shown.len() {
+            v.row_ix(n, ui.Box { style: if n == s.files_sel { k.picked } else { k.row }, h: .Fixed(ROW_H), align: .Center }) { mut v =>
+                v.on_click(.Pick(n))
+                v.text("t", s.files[s.files_shown[n]], k.mono)
+            }
+        }
+    }
+    v.text("status", "⏎ view   ⌘K actions   esc close", k.dim)
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let k = look_of(mut v)
+    v.stack("root", ui.Box { h: .Fill }) { mut v =>
+        v.col("main", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.all(MARGIN) }) { mut v =>
+            if s.overlay != .Menu && s.overlay != .Prompt { keys(mut v) }
+            match s.overlay {
+                .Pager => draw_page(s, k, mut v)
+                .Picker => draw_picker(s, k, mut v)
+                _ => draw_main(s, k, mut v)
+            }
+        }
+        let title = match s.target { .Some(i) => clip(i.name, 60), .None => "" }
+        ui.kit.dialog(mut v, "menu", s.overlay == .Menu, title, .Dark, .Escape) { mut v =>
+            keys(mut v)
+            v.col("acts", ui.Box {}) { mut v =>
+                for i in 0..s.menu.len() {
+                    v.row_ix(i, ui.Box { style: if i == s.menu_sel { k.picked } else { k.row }, h: .Fixed(26.0), align: .Center }) { mut v =>
+                        v.on_click(.PickAct(i))
+                        v.text("t", s.menu[i].label(), k.plain)
+                    }
+                }
+            }
+        }
+        ui.kit.dialog(mut v, "prompt", s.overlay == .Prompt, "Task for ${s.task_agent} in $title", .Dark, .Escape) { mut v =>
+            keys(mut v)
+            v.field("task", "Task, or empty for none", s.typed, ui.FieldSpec {}) { move t => .Typed(t) }
+            field_keys(mut v)
+            v.button("go", "Start", .Enter)
+        }
+    }
+}

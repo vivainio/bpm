@@ -1,0 +1,131 @@
+/// The window driven without a screen: keys and clicks go through the real drawing code.
+namespace bpm
+
+fn test_config() -> Config {
+    Config { home: "/h", repos_root: "/h/r", jira_db: "", path: "", data_dir: "", zoxide_dir: "", claude_dir: "", codex_dir: "", projects: [Project { name: "foo", prefixes: ["foo-"] }] }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move msg)
+    cmds
+}
+
+fn dir(path: str, repo: bool) -> Item { Item { kind: .Dir, id: path.clone(), name: basename(path), note: path.clone(), filter: path.clone(), dir: path.clone(), cloned: repo } }
+
+fn ready() -> State {
+    let s = State.new(test_config(), 1000)
+    start(mut s, .Dirs)
+    apply(mut s, Answer { job: .Dirs, items: [dir("/h/r/one", true), dir("/h/r/two", true), dir("/h/three", false)] })
+    s.queue.clear()
+    s
+}
+
+fn asked_for(s: State) -> Job { s.queue[s.queue.len() - 1].job.clone() }
+
+fn press(mut w: ui.Scene<Msg>, mut s: State, mut sh: ui.FakeShell, key: ui.KeyIn, mods: ui.Mods) {
+    w.input_with(mut s, ui.Input.Key { key, mods }, draw, on)
+    let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, draw)
+}
+
+test "keys work while the filter has the focus" {
+    let s = ready()
+    let w = ui.Scene.open<Msg>(1024, 1200.0, 760.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, draw)
+    let field = ui.key("root").child("main").child("panes").child("left").child("filter")
+    w.input_with(mut s, ui.Input.Focus { id: field }, draw, on)
+    let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, draw)
+
+    press(mut w, mut s, mut sh, .Down, ui.Mods {})
+    assert s.lists[0].sel == 1
+    press(mut w, mut s, mut sh, .Enter, ui.Mods {})
+    assert asked_for(s) is .Files { dir: "/h/r/two" }
+
+    press(mut w, mut s, mut sh, .Char { ch: 'k' }, ui.Mods { cmd: true })
+    assert s.overlay == .Menu
+    press(mut w, mut s, mut sh, .Down, ui.Mods {})
+    assert s.menu_sel == 1 && s.lists[0].sel == 1
+    press(mut w, mut s, mut sh, .Escape, ui.Mods {})
+    assert s.overlay == .None
+
+    press(mut w, mut s, mut sh, .Char { ch: '2' }, ui.Mods { cmd: true })
+    assert s.tab == .Repos
+}
+
+test "every screen draws" {
+    let s = ready()
+    let w = ui.Scene.open<Msg>(1024, 1200.0, 760.0)
+    let sh = ui.FakeShell {}
+    let file = Item { kind: .File, id: "a", name: "a", dir: "/h/r/one", extra: "a", code: " M" }
+    apply(mut s, Answer { job: .DirDetail { dir: "/h/r/one" }, lines: [line("main", .Strong), line("", .Plain), Line { text: " M a", item: .Some(file) }], text: "main ●1" })
+    for t in TABS {
+        update(mut s, .Show(t))
+        let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+    update(mut s, .Show(.Dirs))
+    for o in [Overlay.Menu, .Prompt, .Picker, .Pager, .None] {
+        s.overlay = o
+        w.invalidate()
+        let _ = w.step_outline_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+    update(mut s, .LinkEnter)
+    let .Page { title, diff, .. } = asked_for(s) else { assert false; return }
+    assert title == "diff a" && diff
+}
+
+test "a reload keeps the selection" {
+    let s = ready()
+    update(mut s, .Select(1))
+    apply(mut s, Answer { job: .Dirs, items: [dir("/h/new", true), dir("/h/r/one", true), dir("/h/r/two", true)] })
+    assert s.lists[0].sel == 2
+}
+
+test "repositories know their clones, projects and forks" {
+    let s = ready()
+    let repo = Item { kind: .Repo, id: "Me/One", name: "Me/One", repo: "Me/One", filter: "Me/One" }
+    let foo = Item { kind: .Repo, id: "me/foo-x", name: "me/foo-x", repo: "me/foo-x", filter: "me/foo-x" }
+    let fork = Item { kind: .Repo, id: "me/f", name: "me/f", repo: "me/f", filter: "me/f", fork: true }
+    apply(mut s, Answer { job: .Clones, items: [Item { kind: .Repo, id: "", name: "", repo: "me/one", dir: "/h/r/one" }] })
+    apply(mut s, Answer { job: .Repos { fresh: false }, items: [repo, foo, fork] })
+    assert s.lists[1].items.len() == 2
+    assert s.lists[1].items[0].cloned && s.lists[1].items[0].dir == "/h/r/one"
+    assert s.lists[1].items[1].dir == "/h/r/foo/foo-x"
+    assert matching(s.lists[1].items, "@foo") == [1]
+    update(mut s, .Do(.Forks))
+    assert s.lists[1].items.len() == 3
+}
+
+test "a pull is a job that shows its output" {
+    let s = ready()
+    update(mut s, .Do(.Pull))
+    let .Run { id, argv, .. } = asked_for(s) else { assert false; return }
+    assert argv[0][argv[0].len() - 2] == "pull"
+    let queued = s.queue.len()
+    update(mut s, .Do(.Pull))
+    assert s.queue.len() == queued
+    apply(mut s, Answer { job: asked_for(s), text: "boom", problem: "boom" })
+    assert s.lists[4].items[0].id == id && s.lists[4].items[0].note == "failed" && s.lists[4].items[0].body == "boom"
+}
+
+fn issue(key: str, project: str) -> Item { Item { kind: .Issue, id: key.clone(), name: key.clone(), extra: project.clone() } }
+
+test "issues are sorted with pins on top" {
+    let all: Vec<Item> = [issue("b", "z"), issue("a", "y"), issue("c", "x")]
+    assert [i.id.clone() for i in order_issues(all, [], "updated")] == ["b", "a", "c"]
+    assert [i.id.clone() for i in order_issues(all, ["b"], "project")] == ["b", "c", "a"]
+}
+
+test "GitHub, Jira and Herdr answers" {
+    let prs = pr_items(r#"[{"number":7,"title":"T","url":"https://github.com/o/n/pull/7","isDraft":true,"author":{"login":"me"},"createdAt":"2026-01-02T03:04:05Z"}]"#, "")
+    assert prs.len() == 1 && prs[0].repo == "o/n" && prs[0].note == "draft T" && prs[0].updated == 1767323045
+    let lines = pr_lines(r#"{"headRefName":"h","baseRefName":"b","additions":1,"deletions":2,"reviewDecision":"REVIEW_REQUIRED","body":"x\ny","statusCheckRollup":[{"name":"ci","conclusion":"FAILURE"}]}"#)
+    assert lines[0].text == "h → b  +1 -2" && lines[1].text == "review required"
+    assert lines[4].text == "failure  ci" && lines[4].tone == .Bad
+    let issues = issue_items(r#"[{"id":"u","key":"K-1","summary":"S","assignee":null,"description":null}]"#)
+    assert issues.len() == 1 && issues[0].name == "K-1" && issues[0].number == ""
+    let spaces = parse_spaces(r#"{"spaces":[{"id":"1","name":"x","folder":"/a","tabs":[{"id":"t","name":"LazyGit","terminals":[]}]},{"id":"2","name":"b","folder":"/c"}]}"#)
+    assert spaces.len() == 2 && spaces[0].lazygit == "t"
+    let .Some(found) = find_space(spaces, "/a", "b") else { assert false; return }
+    assert found.id == "2"
+}
