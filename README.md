@@ -17,3 +17,7 @@ Needs macOS on Apple Silicon, the Xcode Command Line Tools and
 blood test
 blood run
 ```
+
+## License
+
+[MIT](LICENSE). The directory ranking is adapted from zoxide, also MIT; see [LICENSE-zoxide](LICENSE-zoxide).
