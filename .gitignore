@@ -6,4 +6,6 @@
 *.exp
 *.o
 *.obj
-bpm
+/bpm
+/dist/
+/screenshot.png

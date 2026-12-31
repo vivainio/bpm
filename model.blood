@@ -58,6 +58,7 @@ pub struct Config {
     pub zoxide_dir: str
     pub claude_dir: str
     pub codex_dir: str
+    pub env: Vec<str> = []
 }
 
 /// Repositories whose names start with one of `prefixes` are kept in `repos_root/name`.
@@ -85,6 +86,7 @@ pub enum Job {
     Files { dir: str }
     /// Show a command's output.
     Page { title: str, argv: Vec<str>, cwd: str, diff: bool }
+    View { title: str, file: str }
     Transcript { title: str, tool: str, file: str }
     Pin { path: str }
     SavePref { name: str, value: str }
@@ -92,6 +94,9 @@ pub enum Job {
     Run { id: str, argv: Vec<Vec<str>>, cwd: str, dir: str }
     /// Something with no output worth showing, such as opening a browser.
     Quiet { argv: Vec<str>, cwd: str }
+    /// A URL, file or directory, with its usual application.
+    Open { target: str }
+    Copy { text: str }
     Terminal { dir: str, command: str }
     Herd { op: Herdr, dir: str, name: str, argv: Vec<str>, task: str }
 }

@@ -2,27 +2,6 @@
 /// Nothing here touches the window.
 namespace bpm
 
-pub struct Out { pub ok: bool, pub out: str, pub err: str }
-
-const SECOND: u64 = 1000000000
-
-/// Runs `argv` in `cwd`. Apps started from Finder get a bare PATH, so the usual places are added.
-fn run(argv: Vec<str>, cwd: str, c: Config, seconds: u64) -> Out needs { std.sys.Process } {
-    let full: Vec<str> = ["/usr/bin/env", "PATH=${c.path}:/opt/homebrew/bin:/usr/local/bin:${c.home}/.local/bin", "GIT_TERMINAL_PROMPT=0", "LC_CTYPE=UTF-8"]
-    for a in argv { full.push(a.clone()) }
-    let cmd = std.sys.argv_command(full)
-    cmd.stdout = .Capture
-    cmd.stderr = .Capture
-    cmd.cwd = cwd.clone()
-    cmd.timeout_ns = seconds * SECOND
-    try {
-        let o = std.sys.Process.run_status(cmd)?
-        let ok = o.status is .Code { code: 0 }
-        let quiet = "${argv[0]} failed without a message"
-        Out { ok, out: o.stdout.clone(), err: if ok || !o.stderr.trim().is_empty() { o.stderr.clone() } else if !o.stdout.trim().is_empty() { o.stdout.clone() } else { quiet } }
-    } catch { e => Out { ok: false, out: "", err: "cannot run ${argv[0]}: $e" } }
-}
-
 /// Browsing must never take the index lock away from a real git command.
 fn git(dir: str, args: Vec<str>) -> Vec<str> {
     let argv: Vec<str> = ["git", "--no-optional-locks", "-C", dir.clone()]
@@ -91,19 +70,20 @@ fn load_dirs(c: Config) -> Answer needs { std.sys.Fs, std.sys.Process, std.sys.C
         texts.push(v.out.clone())
         let p = run(["sqlite3", "-readonly", db.clone(), "SELECT path FROM pins ORDER BY position"], "", c, 10)
         for l in p.out.lines() {
-            if is_dir(l) { pins.push(l.clone()) }
+            if is_dir(l) { pins.push(slashes(l)) }
         }
         if !p.ok { problem = "cannot read ppm's pins: ${oneline(p.err)}" }
     }
     for t in texts {
         for l in t.lines() {
             let .Some(v) = parse_visit(l) else { continue }
-            let old = visits.lookup(v.path)
+            let path = slashes(v.path)
+            let old = visits.lookup(path)
             let sum = match old {
-                .Some(o) => Visit { path: v.path.clone(), rank: o.rank + v.rank, last: if o.last > v.last { o.last } else { v.last } }
-                .None => Visit { path: v.path.clone(), rank: v.rank, last: v.last }
+                .Some(o) => Visit { path: path.clone(), rank: o.rank + v.rank, last: if o.last > v.last { o.last } else { v.last } }
+                .None => Visit { path: path.clone(), rank: v.rank, last: v.last }
             }
-            visits.insert(v.path.clone(), sum)
+            visits.insert(path, sum)
         }
     }
     let ranked: Vec<Scored> = []
@@ -189,19 +169,32 @@ fn dir_detail(dir: str, c: Config) -> Answer needs { std.sys.Fs, std.sys.Process
     Answer { job, lines, text: summary(s) }
 }
 
+/// Files below `dir` that aren't hidden, relative to it, at most `MOST_FILES`.
+fn walk_files(dir: str, below: str, mut found: Vec<str>) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list("$dir/$below") ?? [] {
+        if found.len() >= MOST_FILES { return }
+        if e.name.starts_with(".") || e.name == "node_modules" { continue }
+        if e.kind is .Dir { walk_files(dir, "$below${e.name}/", mut found) }
+        if e.kind is .File { found.push("$below${e.name}") }
+    }
+}
+
+const MOST_FILES: u64 = 50000
+
 /// Files below `dir`: what git doesn't ignore, or everything not hidden outside a repository.
 fn load_files(dir: str, c: Config) -> Answer needs { std.sys.Fs, std.sys.Process } {
     let job = Job.Files { dir: dir.clone() }
     if !is_dir(dir) { return Answer { job, problem: "no directory here" } }
-    let argv: Vec<str> = if root_of(dir).is_empty() {
-        ["find", ".", "(", "-name", ".?*", "-o", "-name", "node_modules", ")", "-prune", "-o", "-type", "f", "-print0"]
-    } else { git(dir, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]) }
-    let o = run(argv, dir, c, 30)
-    // `find` also fails when it can't enter some directory.
-    if !o.ok && o.out.is_empty() { return Answer { job, problem: oneline(o.err) } }
+    if root_of(dir).is_empty() {
+        let found: Vec<str> = []
+        walk_files(dir, "", mut found)
+        return Answer { job, lines: [line(p, .Plain) for p in found] }
+    }
+    let o = run(git(dir, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]), dir, c, 30)
+    if !o.ok { return Answer { job, problem: oneline(o.err) } }
     let lines: Vec<Line> = []
     for p in o.out.split("\0") {
-        if !p.is_empty() { lines.push(line(if p.starts_with("./") { p[2..p.len()].clone() } else { p.clone() }, .Plain)) }
+        if !p.is_empty() { lines.push(line(p, .Plain)) }
     }
     Answer { job, lines }
 }
@@ -409,25 +402,7 @@ fn toggle_pin(path: str, c: Config) -> Answer needs { std.sys.Fs, std.sys.Proces
     Answer { job: .Pin { path: path.clone() }, items: a.items.clone(), problem: if made is .Some(_) && o.ok { "" } else { "cannot pin: ${oneline(o.err)}" } }
 }
 
-// Herdr and terminals ------------------------------------------------------------
-
-/// Opens a terminal window in `dir`, running `command` first unless it is empty.
-fn open_terminal(dir: str, command: str, c: Config) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if !is_dir(dir) { return "${tilde(dir, c.home)} is not a directory" }
-    // Terminals run a `.command` file they are asked to open. It removes itself.
-    let folder = "${c.home}/.cache/bpm"
-    let file = "$folder/run-${std.sys.Clock.now()}.command"
-    let script = "#!/bin/zsh -l\nrm -f -- \"$$0\"\ncd ${quoted(dir)} || exit 1\n$command\nexec \"$$SHELL\" -l\n"
-    let wrote: Option<()> = try {
-        std.sys.Fs.make_dir_all(folder)?
-        std.sys.Fs.write_atomic(file, script)?
-    }
-    if wrote is .None { return "cannot write $file" }
-    let ch = run(["chmod", "700", file.clone()], "", c, 5)
-    if !ch.ok { return oneline(ch.err) }
-    let o = run(["open", "-a", c.terminal.clone(), file], "", c, 20)
-    if o.ok { "" } else { oneline(o.err) }
-}
+// Herdr ------------------------------------------------------------------------
 
 /// A space in `herdr-app ls`.
 pub struct Space { pub id: str, pub name: str, pub folder: str, pub active: bool, pub lazygit: str }
@@ -457,7 +432,7 @@ pub fn parse_spaces(json: str) -> Vec<Space> {
             }
         }
         spaces.push(Space {
-            id: text_at(s, ["id"]), name: text_at(s, ["name"]), folder: text_at(s, ["folder"])
+            id: text_at(s, ["id"]), name: text_at(s, ["name"]), folder: slashes(text_at(s, ["folder"]))
             active: s.bool_or("active", false) ?? false, lazygit
         })
     }
@@ -541,7 +516,7 @@ pub fn perform(job: Job, c: Config) -> Answer needs { std.sys.Fs, std.sys.Proces
         .Clones => load_clones(c)
         .Spaces => {
             let o = run(["herdr-app", "ls"], "", c, 20)
-            let items = [Item { kind: .Dir, id: s.id.clone(), name: s.name.clone(), dir: s.folder.clone() } for s in parse_spaces(o.out)]
+            let items = [Item { kind: .Dir, id: s.id.clone(), name: s.name.clone(), dir: slashes(s.folder) } for s in parse_spaces(o.out)]
             Answer { job: .Spaces, items }
         }
         .Repos { fresh } => load_repos(fresh, c)
@@ -566,6 +541,12 @@ pub fn perform(job: Job, c: Config) -> Answer needs { std.sys.Fs, std.sys.Proces
             let differs = diff && !o.out.is_empty()
             if o.ok || differs { Answer { job: job.clone(), lines: text_lines(o.out, diff) } } else { Answer { job: job.clone(), problem: oneline(o.err) } }
         }
+        .View { title, file } => {
+            let there: Option<std.sys.Stat> = try std.sys.Fs.stat(file)
+            if there is .Some(_) { Answer { job: job.clone(), lines: text_lines(stretch(file, 0, 1000000), false) } } else { Answer { job: job.clone(), problem: "cannot read $file" } }
+        }
+        .Open { target } => Answer { job: job.clone(), problem: open_target(target, c) }
+        .Copy { text } => Answer { job: job.clone(), problem: copy_text(text, c) }
         .Transcript { title, tool, file } => Answer { job: job.clone(), lines: text_lines(transcript(tool, file), false) }
         .Pin { path } => toggle_pin(path, c)
         .SavePref { name, value } => {
@@ -579,7 +560,8 @@ pub fn perform(job: Job, c: Config) -> Answer needs { std.sys.Fs, std.sys.Proces
         .Run { id, argv, cwd, dir } => {
             let text = ""
             for a in argv {
-                let o = run(a, cwd, c, 900)
+                // A clone makes the directory that the steps after it run in.
+                let o = run(a, if a.len() > 2 && a[2] == "clone" { "" } else { cwd.clone() }, c, 900)
                 text.push(o.out)
                 text.push(o.err)
                 if !o.ok { return Answer { job: job.clone(), text, problem: first_line(o.err, 200) } }
@@ -595,20 +577,29 @@ pub fn perform(job: Job, c: Config) -> Answer needs { std.sys.Fs, std.sys.Proces
     }
 }
 
+/// A directory named by a variable, or "" when it isn't set to an absolute path.
+fn env_dir(name: str) -> str needs { std.sys.Env } {
+    let set = slashes(std.sys.Env.var(name) ?? "")
+    if is_absolute(set) { set } else { "" }
+}
+
+fn or_else(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
 /// Reads the settings, or an explanation of what is wrong with them.
-pub fn load_config(home: str) -> (Config, str) needs { std.sys.Fs, std.sys.Env } {
-    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+pub fn load_config() -> (Config, str) needs { std.sys.Fs, std.sys.Env } {
+    let home = slashes(std.sys.home_dir() ?? "")
+    let local = env_dir("LOCALAPPDATA")
+    let cache = if std.os.windows() { local.clone() } else { env_dir("XDG_CACHE_HOME") }
     let terminal = match std.sys.Env.var("TERM_PROGRAM") ?? "" { "ghostty" => "Ghostty", "iTerm.app" => "iTerm", _ => "Terminal" }
     // Workers can't read the environment, so what they need from it is kept here.
-    let xdg = std.sys.Env.var("XDG_DATA_HOME") ?? ""
-    let data_dir = if xdg.starts_with("/") { xdg } else { "$home/.local/share" }
-    let own = std.sys.Env.var("_ZO_DATA_DIR") ?? ""
+    let data_dir = or_else(env_dir("XDG_DATA_HOME"), "$home/.local/share")
     let c = Config {
         home: home.clone(), terminal, repos_root: "$home/r", path: std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
-        zoxide_dir: if own.starts_with("/") { own } else { "$data_dir/zoxide" }, data_dir
-        claude_dir: std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? "$home/.claude"
-        codex_dir: std.sys.Env.var("CODEX_HOME") ?? "$home/.codex"
-        jira_db: if cache.starts_with("/") { "$cache/ppm/zaira.db" } else { "$home/.cache/ppm/zaira.db" }
+        zoxide_dir: or_else(env_dir("_ZO_DATA_DIR"), if std.os.windows() { "$local/zoxide" } else { "$data_dir/zoxide" }), data_dir
+        claude_dir: or_else(env_dir("CLAUDE_CONFIG_DIR"), "$home/.claude")
+        codex_dir: or_else(env_dir("CODEX_HOME"), "$home/.codex")
+        jira_db: "${or_else(cache, "$home/.cache")}/ppm/zaira.db"
+        env: environment()
     }
     let file = "$home/.config/bpm/config.json"
     if !exists(file) { return (c, "") }
@@ -617,9 +608,9 @@ pub fn load_config(home: str) -> (Config, str) needs { std.sys.Fs, std.sys.Env }
     let set = text_at(r, ["terminal"])
     if !set.is_empty() { c.terminal = set }
     let root = text_at(r, ["repos_root"])
-    if !root.is_empty() { c.repos_root = expand(root, home) }
+    if !root.is_empty() { c.repos_root = expand(slashes(root), home) }
     let db = text_at(r, ["jira_db"])
-    if !db.is_empty() { c.jira_db = expand(db, home) }
+    if !db.is_empty() { c.jira_db = expand(slashes(db), home) }
     c.orgs = strings(r.opt_field("orgs") ?? .None)
     if (r.opt_field("projects") ?? .None) is .Some(found) {
         let fields = found

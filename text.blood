@@ -52,9 +52,6 @@ pub fn first_line(text: str, max: u64) -> str {
     ""
 }
 
-/// `'text'` for a POSIX shell.
-pub fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
-
 /// A string literal for SQLite.
 pub fn sql_text(text: str) -> str { "'${text.replace("'", "''")}'" }
 

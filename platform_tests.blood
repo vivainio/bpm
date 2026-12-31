@@ -1,0 +1,61 @@
+/// These run real programs, in a directory with an awkward name.
+namespace bpm
+
+fn scratch(name: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let base = slashes(std.sys.Env.var(if std.os.windows() { "TEMP" } else { "TMPDIR" }) ?? "/tmp")
+    let dir = "$base/bpm test's ${std.sys.Clock.now()}/$name"
+    let made: Option<()> = try std.sys.Fs.make_dir_all(dir)
+    assert made is .Some(_)
+    dir
+}
+
+fn write(file: str, text: str) needs { std.sys.Fs } {
+    let wrote: Option<()> = try std.sys.Fs.write_atomic(file, text)
+    assert wrote is .Some(_)
+}
+
+test "git and files in a real directory" {
+    provide { std.sys.Host } {
+        let (c, _) = load_config()
+        assert is_absolute(c.home) && is_dir(c.home) && !c.home.contains("\\")
+        let dir = scratch("one two")
+        write("$dir/a b.txt", "one\n")
+        write("$dir/.hidden", "")
+        let found = perform(.Files { dir: dir.clone() }, c)
+        assert [l.text.clone() for l in found.lines] == ["a b.txt"]
+        let init = run(["git", "init", "-q", dir.clone()], "", c, 30)
+        assert init.err == ""
+        let detail = perform(.DirDetail { dir: dir.clone() }, c)
+        assert detail.text.contains("●2")
+        let page = perform(.View { title: "", file: "$dir/a b.txt" }, c)
+        assert page.lines.len() == 1 && page.lines[0].text == "one"
+        assert perform(.Page { title: "", argv: git(dir, ["diff", "--no-ext-diff", "--no-index", "--", "/dev/null", "a b.txt"]), cwd: dir.clone(), diff: true }, c).problem == ""
+        assert !run(["no-such-program-bpm"], "", c, 10).ok
+    }
+}
+
+// Not on macOS, where they would disturb whoever runs the tests.
+@target(os: "windows")
+test "the clipboard on Windows" {
+    provide { std.sys.Host } {
+        let (c, _) = load_config()
+        let text = "it's $$(1+1) \"é\""
+        assert copy_text(text, c) == ""
+        let same = powershell("if ((Get-Clipboard -Raw).TrimEnd() -ne $$env:BPM_ARG) { throw 'differs' }", text, "", c)
+        assert same.err == "" && same.ok
+    }
+}
+
+@target(os: "windows")
+test "a terminal on Windows" {
+    provide { std.sys.Host } {
+        let (c, _) = load_config()
+        let dir = scratch("term")
+        assert open_terminal(dir, "Set-Content done.txt ${ps_quoted("it's")}; exit", c) == ""
+        let start = std.sys.Clock.now()
+        while !exists("$dir/done.txt") && std.sys.Clock.now() - start < 15 * SECOND {
+            let _ = run(["ping", "-n", "2", "127.0.0.1"], "", c, 5)
+        }
+        assert (std.sys.Fs.read_text("$dir/done.txt") ?? "").trim() == "it's"
+    }
+}

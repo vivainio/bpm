@@ -44,7 +44,8 @@ test "slugs of GitHub remotes" {
 }
 
 test "quoting for the shell and SQLite" {
-    assert quoted("it's") == "'it'\\''s'"
+    assert sh_quoted("it's") == "'it'\\''s'"
+    assert ps_quoted("it's ’") == "'it''s ’’'"
     assert sql_text("it's") == "'it''s'"
 }
 

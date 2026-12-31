@@ -1,0 +1,136 @@
+/// Everything that differs between macOS and Windows.
+/// Paths are kept with forward slashes, which Windows accepts too.
+namespace bpm
+
+pub struct Out { pub ok: bool, pub out: str, pub err: str }
+
+const SECOND: u64 = 1000000000
+
+/// The key that `ui.Mods.cmd` stands for, and what precedes the arrows for the detail lines.
+pub fn cmd_key(key: str) -> str { if std.os.windows() { "Ctrl+$key" } else { "⌘$key" } }
+pub fn opt_key(key: str) -> str { if std.os.windows() { "Alt+$key" } else { "⌥$key" } }
+
+pub fn slashes(path: str) -> str { if std.os.windows() { path.replace("\\", "/") } else { path.clone() } }
+
+pub fn is_absolute(path: str) -> bool { std.path.is_abs_in(std.path.host_flavor(), path) }
+
+/// This process's environment as `KEY=VALUE`.
+fn environment() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let key = e.key.to_str() ?? ""
+        let value: Option<str> = try e.value.to_str()
+        // Windows keeps the current directory of each drive in variables such as `=C:`.
+        if key.is_empty() || key.starts_with("=") { continue }
+        if value is .Some(v) { out.push("$key=$v") }
+    }
+    out
+}
+
+/// Runs `argv` in `cwd`.
+fn run(argv: Vec<str>, cwd: str, c: Config, seconds: u64) -> Out needs { std.sys.Process } { run_with(argv, [], cwd, c, seconds) }
+
+/// The same with `extra` variables, as `KEY=VALUE`.
+fn run_with(argv: Vec<str>, extra: Vec<str>, cwd: str, c: Config, seconds: u64) -> Out needs { std.sys.Process } {
+    let full: Vec<str> = []
+    let env: Vec<str> = ["GIT_TERMINAL_PROMPT=0"]
+    for e in extra { env.push(e.clone()) }
+    if !std.os.windows() {
+        // Apps started from Finder get a bare PATH, so the usual places are added.
+        full.push("/usr/bin/env")
+        full.push("PATH=${c.path}:/opt/homebrew/bin:/usr/local/bin:${c.home}/.local/bin")
+        full.push("LC_CTYPE=UTF-8")
+        for e in env { full.push(e.clone()) }
+    }
+    for a in argv { full.push(a.clone()) }
+    let cmd = std.sys.argv_command(full)
+    if std.os.windows() {
+        for e in c.env { env.push(e.clone()) }
+        cmd.env = .Some(env)
+    }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = seconds * SECOND
+    try {
+        let o = if std.os.windows() { run_ungrouped(cmd)? } else { std.sys.Process.run_status(cmd)? }
+        let ok = o.status is .Code { code: 0 }
+        let quiet = "${argv[0]} failed without a message"
+        Out { ok, out: o.stdout.clone(), err: if ok || !o.stderr.trim().is_empty() { o.stderr.clone() } else if !o.stdout.trim().is_empty() { o.stdout.clone() } else { quiet } }
+    } catch { e => Out { ok: false, out: "", err: "cannot run ${argv[0]}: $e" } }
+}
+
+/// `run_status` on Windows ends everything a program started as soon as that program ends,
+/// which would close the terminals and browsers opened here.
+fn run_ungrouped(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, how)?
+    std.sys.IoChild.close(move child)?
+}
+
+/// Runs a fixed PowerShell script. Its input is only ever in `$env:BPM_ARG` and `$env:BPM_DIR`,
+/// so that nothing in a name can be taken for code.
+fn powershell(script: str, arg: str, dir: str, c: Config) -> Out needs { std.sys.Process } {
+    let argv: Vec<str> = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "$$ErrorActionPreference = 'Stop'; $script"]
+    run_with(argv, ["BPM_ARG=$arg", "BPM_DIR=$dir"], "", c, 30)
+}
+
+fn outcome(o: Out) -> str { if o.ok { "" } else { oneline(o.err) } }
+
+/// Opens a URL, file or directory with its usual application.
+fn open_target(target: str, c: Config) -> str needs { std.sys.Process } {
+    outcome(if std.os.windows() { powershell("Start-Process -FilePath $$env:BPM_ARG", target, "", c) } else { run(["open", target.clone()], "", c, 30) })
+}
+
+fn copy_text(text: str, c: Config) -> str needs { std.sys.Process } {
+    // No shell sees the text itself; it is an argument.
+    outcome(if std.os.windows() { powershell("Set-Clipboard -Value $$env:BPM_ARG", text, "", c) } else { run(["/bin/sh", "-c", "printf %s \"$$1\" | pbcopy", "sh", text.clone()], "", c, 10) })
+}
+
+/// `'text'` for a POSIX shell.
+pub fn sh_quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+/// `'text'` for PowerShell, which also takes typographic quotes for quotes.
+pub fn ps_quoted(text: str) -> str {
+    let out = text.replace("'", "''")
+    for q in ["‘", "’", "‚", "‛"] { out = out.replace(q, "$q$q") }
+    "'$out'"
+}
+
+/// `argv` as a command for the shell that `open_terminal` starts.
+pub fn shell_command(argv: Vec<str>) -> str {
+    // The program is a plain name, which PowerShell would print if it were quoted.
+    let words: Vec<str> = [argv[0].clone()]
+    for a in argv.slice(1, argv.len()) { words.push(if std.os.windows() { ps_quoted(a) } else { sh_quoted(a) }) }
+    std.text.join(words, " ")
+}
+
+/// Edits a file of the directory the terminal is in.
+pub fn edit_command(file: str) -> str {
+    if std.os.windows() {
+        let editor = "$$e = if ($$env:VISUAL) { $$env:VISUAL } elseif ($$env:EDITOR) { $$env:EDITOR } else { 'notepad' }"
+        "$$f = ${ps_quoted("./$file")}; $editor; Invoke-Expression \"$$e `$$f\""
+    } else { "$${VISUAL:-$${EDITOR:-vi}} ${sh_quoted("./$file")}" }
+}
+
+/// Opens a terminal window in `dir`, running `command` first unless it is empty.
+fn open_terminal(dir: str, command: str, c: Config) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !is_dir(dir) { return "${tilde(dir, c.home)} is not a directory" }
+    if std.os.windows() {
+        // The new window inherits the variables, and drops them before it runs the command.
+        let inner = "$$c = $$env:BPM_ARG; Remove-Item Env:BPM_*, Env:GIT_TERMINAL_PROMPT; if ($$c) { Invoke-Expression $$c }"
+        return outcome(powershell("Start-Process powershell.exe -WorkingDirectory $$env:BPM_DIR -ArgumentList '-NoExit -Command \"$inner\"'", command, dir, c))
+    }
+    // Terminals run a `.command` file they are asked to open. It removes itself.
+    let folder = "${c.home}/.cache/bpm"
+    let file = "$folder/run-${std.sys.Clock.now()}.command"
+    let script = "#!/bin/zsh -l\nrm -f -- \"$$0\"\ncd ${sh_quoted(dir)} || exit 1\n$command\nexec \"$$SHELL\" -l\n"
+    let wrote: Option<()> = try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic(file, script)?
+    }
+    if wrote is .None { return "cannot write $file" }
+    let ch = run(["chmod", "700", file.clone()], "", c, 5)
+    if !ch.ok { return oneline(ch.err) }
+    outcome(run(["open", "-a", c.terminal.clone(), file], "", c, 20))
+}

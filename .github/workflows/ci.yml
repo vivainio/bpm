@@ -1,0 +1,138 @@
+# Tests and builds every push. A tag such as v0.1.0 also publishes the packages as a release.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # For any processor, not just the runner's.
+  BLOOD_CPU: generic
+
+jobs:
+  macos:
+    name: macOS (Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@v6
+      # v0.0.28; it reads the version to install from package.blood.
+      - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211
+      - run: blood check
+      - run: blood test
+      - run: blood build --release -o bpm
+      - name: Package
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)
+          mkdir -p dist/bpm/bpm.app/Contents/MacOS
+          cp bpm dist/bpm/bpm.app/Contents/MacOS/
+          sed "s/@VERSION@/$version/" packaging/Info.plist > dist/bpm/bpm.app/Contents/Info.plist
+          codesign --force --sign - dist/bpm/bpm.app
+          codesign --verify --strict dist/bpm/bpm.app
+          cp README.md LICENSE LICENSE-zoxide dist/bpm/
+          cp ~/.blood/toolchains/v*/LICENSE dist/bpm/LICENSE-blood
+          ditto -c -k --keepParent dist/bpm "dist/bpm-$version-macos-arm64.zip"
+      - name: Start it
+        run: |
+          git init -q -b main ~/r/sample && touch ~/r/sample/new.txt
+          dist/bpm/bpm.app/Contents/MacOS/bpm & pid=$!
+          sleep 10
+          screencapture -x screenshot.png || true
+          kill $pid
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bpm-macos-arm64
+          path: dist/*.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: screenshot-macos
+          path: screenshot.png
+          if-no-files-found: ignore
+
+  windows:
+    name: Windows (x86-64)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+      # setup-blood has no Windows support yet. The installer is from the same commit as above.
+      - name: Install Blood
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = "$env:RUNNER_TEMP\blood"
+          Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/c3b7430d145ebedb7248e0b92a86780d14c8c211/tools/install/install.ps1 -OutFile "$env:RUNNER_TEMP\install.ps1"
+          & "$env:RUNNER_TEMP\install.ps1" -Version 0.0.28 -ExpectedSha256 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b -InstallRoot $root -NoPathUpdate
+          "$root\bin" >> $env:GITHUB_PATH
+          "BLOOD_ROOT=$root" >> $env:GITHUB_ENV
+      - run: blood check
+      - run: blood test
+      - run: blood build --release -o bpm.exe
+      - name: Package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Select-String -Path package.blood -Pattern '^ *version: "(.*)"').Matches[0].Groups[1].Value
+          New-Item -ItemType Directory dist\bpm | Out-Null
+          Copy-Item bpm.exe, README.md, LICENSE, LICENSE-zoxide dist\bpm
+          $license = Get-ChildItem $env:BLOOD_ROOT -Recurse -Filter LICENSE | Select-Object -First 1
+          Copy-Item $license.FullName dist\bpm\LICENSE-blood
+          Compress-Archive dist\bpm "dist\bpm-$version-windows-x86_64.zip"
+      - name: Start it
+        run: |
+          git init -q -b main "$HOME\r\sample"; New-Item "$HOME\r\sample\new.txt" | Out-Null
+          $p = Start-Process dist\bpm\bpm.exe -PassThru
+          Start-Sleep 15
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $image = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $image.Save("$PWD\screenshot.png")
+          if ($p.HasExited) { throw "bpm exited with $($p.ExitCode)" }
+          Stop-Process $p
+      - uses: actions/upload-artifact@v6
+        with:
+          name: bpm-windows-x86_64
+          path: dist/*.zip
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: screenshot-windows
+          path: screenshot.png
+          if-no-files-found: ignore
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: bpm-*
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::tag $GITHUB_REF_NAME, but package.blood says $version"; exit 1; }
+          cd dist
+          sha256sum *.zip > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "bpm $version" --generate-notes *.zip SHA256SUMS.txt

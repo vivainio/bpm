@@ -419,7 +419,7 @@ pub fn apply(mut s: State, move a: Answer) {
             s.overlay = .Picker
             pick_files(mut s)
         }
-        .Page { title, .. } | .Transcript { title, .. } => {
+        .Page { title, .. } | .View { title, .. } | .Transcript { title, .. } => {
             if !problem.is_empty() { return }
             s.message = ""
             open_page(mut s, title, a.lines.clone())
@@ -437,7 +437,7 @@ pub fn apply(mut s: State, move a: Answer) {
             if s.lists[0].loaded { ask(mut s, .Dirs, false) }
         }
         .Herd { .. } => ask(mut s, .Spaces, false)
-        .SavePref { .. } | .Quiet { .. } | .Terminal { .. } => {}
+        .SavePref { .. } | .Quiet { .. } | .Open { .. } | .Copy { .. } | .Terminal { .. } => {}
     }
 }
 
@@ -538,8 +538,7 @@ fn links(s: State) -> Vec<Item> {
 }
 
 fn copy(mut s: State, text: str, what: str) {
-    // No shell sees the text itself; it is an argument.
-    ask(mut s, .Quiet { argv: ["/bin/sh", "-c", "printf %s \"$$1\" | pbcopy", "sh", text.clone()], cwd: "" }, true)
+    ask(mut s, .Copy { text: text.clone() }, true)
     s.message = "Copied $what"
 }
 
@@ -609,7 +608,7 @@ pub fn act(mut s: State, a: Act, i: Item) {
     let dir = i.dir.clone()
     match a {
         .Terminal => terminal(mut s, dir, "")
-        .Finder => quiet(mut s, ["open", dir], "")
+        .Finder => ask(mut s, .Open { target: dir }, true)
         .Yazi => terminal(mut s, dir, "yazi")
         .LazyGit => ask(mut s, herd_job(.LazyGit, i, "lazygit"), true)
         .Claude => terminal(mut s, dir, "claude")
@@ -658,27 +657,29 @@ pub fn act(mut s: State, a: Act, i: Item) {
             if !i.note.is_empty() { argv.push(i.note.clone()) }
             page(mut s, "diff ${i.extra}", move argv, dir, true)
         }
-        .ViewFile => page(mut s, i.extra, ["head", "-c", "1000000", "./${i.extra}"], dir, false)
-        .EditFile => terminal(mut s, dir, "$${VISUAL:-$${EDITOR:-vi}} ${quoted("./${i.extra}")}")
-        .OpenFile => quiet(mut s, ["open", "./${i.extra}"], dir)
+        .ViewFile => {
+            s.message = "Loading…"
+            ask(mut s, .View { title: i.extra.clone(), file: "$dir/${i.extra}" }, true)
+        }
+        .EditFile => terminal(mut s, dir, edit_command(i.extra))
+        .OpenFile => ask(mut s, .Open { target: "$dir/${i.extra}" }, true)
         .CopyFile => copy(mut s, "$dir/${i.extra}", "file path")
         .ShowPulls => if s.asked.insert(i.id.clone()) { ask(mut s, .Pulls { repo: i.repo.clone() }, true) }
         .ShowClone => go_to_dir(mut s, dir)
         .Clone => job(mut s, "clone ${i.repo}", [clone_argv(i)], "", "")
         .CloneClaude => job(mut s, "clone ${i.repo}, claude", [clone_argv(i), space_argv(dir)], "", "")
-        .Browser => quiet(mut s, ["open", i.url.clone()], "")
+        .Browser => ask(mut s, .Open { target: i.url.clone() }, true)
         .PullsInBrowser => quiet(mut s, ["gh", "pr", "list", "--repo", i.repo.clone(), "--web"], "")
         .Checkout => {
             let steps: Vec<Vec<str>> = []
             if !i.cloned { steps.push(clone_argv(i)) }
-            // Run in the clone, which may have just been made.
-            steps.push(["/bin/sh", "-c", "cd -- \"$$1\" && gh pr checkout \"$$2\"", "sh", dir.clone(), i.number.clone()])
-            job(mut s, "check out ${i.repo} #${i.number}", move steps, "", dir)
+            steps.push(["gh", "pr", "checkout", i.number.clone()])
+            job(mut s, "check out ${i.repo} #${i.number}", move steps, dir, dir)
         }
         .PrDiff => page(mut s, "${i.repo} #${i.number}", ["gh", "pr", "diff", i.number.clone(), "--repo", i.repo.clone()], "", true)
         .PrRead => page(mut s, "${i.repo} #${i.number}", ["gh", "pr", "view", i.number.clone(), "--comments", "--repo", i.repo.clone()], "", false)
         .CopyUrl => copy(mut s, i.url, "URL")
-        .Resume => terminal(mut s, dir, std.text.join([quoted(w) for w in resume_argv(i)], " "))
+        .Resume => terminal(mut s, dir, shell_command(resume_argv(i)))
         .ResumeHerdr => ask(mut s, .Herd { op: .Open, dir, name: i.name.clone(), argv: resume_argv(i), task: "" }, true)
         .ReadTranscript => {
             s.message = "Reading the transcript…"

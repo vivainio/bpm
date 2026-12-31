@@ -2,7 +2,7 @@
 namespace bpm
 
 const MARGIN: f32 = 12.0
-/// Room for the window's own buttons, which lie over the content.
+/// Room for the window's own buttons, which lie over the content on macOS.
 const LIGHTS: f32 = 64.0
 
 struct Look {
@@ -130,14 +130,14 @@ fn draw_list(s: State, k: Look, mut v: ui.View<Msg>) {
 fn draw_detail(s: State, k: Look, mut v: ui.View<Msg>) {
     let .Some(i) = selected(s) else { return }
     v.row("buttons", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-        v.button("menu", "Actions ⌘K", .Menu)
+        v.button("menu", "Actions ${cmd_key("K")}", .Menu)
         if i.kind == .Dir {
-            v.button("files", "Find file ⌘F", .Do(.FindFile))
-            v.button("term", "Terminal ⌘T", .Do(.Terminal))
-            v.button("pin", "Pin ⌘P", .Do(.Pin))
+            v.button("files", "Find file ${cmd_key("F")}", .Do(.FindFile))
+            v.button("term", "Terminal ${cmd_key("T")}", .Do(.Terminal))
+            v.button("pin", "Pin ${cmd_key("P")}", .Do(.Pin))
         }
-        if i.kind == .Repo { v.button("forks", "Forks ⌘G", .Do(.Forks)) }
-        v.button("reload", "Reload ⌘R", .Do(.Reload))
+        if i.kind == .Repo { v.button("forks", "Forks ${cmd_key("G")}", .Do(.Forks)) }
+        v.button("reload", "Reload ${cmd_key("R")}", .Do(.Reload))
     }
     let lines = detail_lines(s, i)
     let has_links = !s.link_filter.is_empty()
@@ -177,7 +177,7 @@ fn draw_main(s: State, k: Look, mut v: ui.View<Msg>) {
     let ix = tab_ix(s.tab)
     let labels = [tab_label(s, t) for t in TABS]
     v.row("top", ui.Box { gap: 0.0 }) { mut v =>
-        v.spacer("lights", .Fixed(LIGHTS), .Fixed(1.0))
+        v.spacer("lights", .Fixed(if std.os.windows() { 0.0 } else { LIGHTS }), .Fixed(1.0))
         ui.kit.tabs(mut v, "tabs", labels.view_of(), ix, .Pill, .Dark) { i => Msg.Show(TABS[i]) }
     }
     v.row("panes", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
@@ -191,12 +191,12 @@ fn draw_main(s: State, k: Look, mut v: ui.View<Msg>) {
         }
         v.col("detail", ui.Box { h: .Fill, gap: 8.0 }) { mut v => draw_detail(s, k, mut v) }
     }
-    v.text("status", if s.message.is_empty() { "↑↓ select   ⏎ open   ⌥↑↓ ⌥⏎ detail lines   ⌘1–6 views   right-click or ⌘K for actions" } else { clip(s.message, 200) }, k.dim)
+    v.text("status", if s.message.is_empty() { "↑↓ select   ⏎ open   ${opt_key("↑↓")} ${opt_key("⏎")} detail lines   ${cmd_key("1–6")} views   right-click or ${cmd_key("K")} for actions" } else { clip(s.message, 200) }, k.dim)
 }
 
 fn draw_page(s: State, k: Look, mut v: ui.View<Msg>) {
     v.row("bar", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-        v.spacer("lights", .Fixed(LIGHTS), .Fixed(1.0))
+        v.spacer("lights", .Fixed(if std.os.windows() { 0.0 } else { LIGHTS }), .Fixed(1.0))
         v.button("back", "Back (esc)", .Escape)
         v.text("title", clip(s.page_title, 160), k.strong)
     }
@@ -211,7 +211,7 @@ fn draw_page(s: State, k: Look, mut v: ui.View<Msg>) {
 
 fn draw_picker(s: State, k: Look, mut v: ui.View<Msg>) {
     v.row("bar", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-        v.spacer("lights", .Fixed(LIGHTS), .Fixed(1.0))
+        v.spacer("lights", .Fixed(if std.os.windows() { 0.0 } else { LIGHTS }), .Fixed(1.0))
         v.button("back", "Back (esc)", .Escape)
         v.text("title", "${tilde(s.files_dir, s.cfg.home)}: ${s.files.len()} files", k.strong)
     }
@@ -225,7 +225,7 @@ fn draw_picker(s: State, k: Look, mut v: ui.View<Msg>) {
             }
         }
     }
-    v.text("status", "⏎ view   ⌘K actions   esc close", k.dim)
+    v.text("status", "⏎ view   ${cmd_key("K")} actions   esc close", k.dim)
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {

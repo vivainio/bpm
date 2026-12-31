@@ -177,6 +177,7 @@ fn summarize(tool: str, path: str, titles: Map<str, str>, home: str) -> Option<I
     } else { title = titles.lookup(id) ?? "" }
     if title.is_empty() { title = prompt }
     if title.is_empty() || dir.is_empty() || id.is_empty() { return .None }
+    dir = slashes(dir)
     let shown = first_line(title, 120)
     .Some(Item {
         kind: .Session

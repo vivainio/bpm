@@ -28,8 +28,8 @@ fn reveal(list: ui.Id, at: u64, height: f32, mut cmds: ui.Cmds<Msg>) {
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let home = std.sys.Env.var("HOME") ?? ""
-        let (cfg, problem) = load_config(home)
+        let (cfg, problem) = load_config()
+        let home = cfg.home.clone()
         let s = State.new(cfg.clone(), std.sys.Clock.wall().ns.to_u64() / 1000000000)
         s.message = problem
         s.issue_sort = std.sys.Fs.read_text("$home/.local/share/bpm/jira-sort") ?? "updated"
@@ -70,7 +70,7 @@ pub fn main() -> u8 {
             provide { ui.WindowHost } {
                 let r = ui.app.Runner.open<ui.app.Main, Msg>()
                 let opened = false
-            let focused = false
+                let focused = false
                 loop {
                     for a in s.queue {
                         let _ = if a.urgent { urgent.send(a.job.clone()) } else { other.send(a.job.clone()) }
