@@ -1,0 +1,12 @@
+namespace bpm
+
+test "filter needs every term, ignoring case" {
+    assert matches("/Users/a/r/Blood-Project", "blood proj")
+    assert matches("/x", "")
+    assert !matches("/Users/a/r/blood", "blood proj")
+}
+
+test "recent visits score higher" {
+    assert frecency(8.0, 10000000, 10000000) == 32.0
+    assert frecency(8.0, 0, 10000000) == 2.0
+}

@@ -1,0 +1,109 @@
+namespace bpm
+
+pub enum Msg { Filter(str), Select(u64), Up, Down }
+
+pub struct State {
+    pub home: str
+    pub dirs: Vec<Dir>
+    pub filter: str = ""
+    /// Indexes into `dirs` that match the filter.
+    pub shown: Vec<u64> = []
+    /// Index into `shown`.
+    pub sel: u64 = 0
+    pub details: Details = Details {}
+}
+
+/// Rows kept above the selection before the list starts to move.
+fn lead() -> u64 { 14 }
+
+pub fn refilter(mut s: State) {
+    s.shown.clear()
+    for i in 0..s.dirs.len() {
+        if matches(s.dirs[i].path, s.filter) { s.shown.push(i) }
+    }
+    s.sel = 0
+}
+
+fn show_selected(mut s: State) needs { std.sys.Process } {
+    s.details = if s.shown.is_empty() { Details {} } else { load_details(s.dirs[s.shown[s.sel]].path) }
+}
+
+fn tilde(path: str, home: str) -> str {
+    if path.starts_with(home) { "~${path[home.len()..path.len()]}" } else { path.clone() }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let dim = v.style(ui.Style { color: .Some(t.muted) })
+    let plain = v.style(ui.Style {})
+    let row = v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0), radius: 6.0, hover_bg: .Some(t.surface) })
+    let picked = v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0), radius: 6.0, bg: .Some(t.border) })
+
+    v.key(ui.KeyIn.Up, ui.Mods {}, Msg.Up)
+    v.key(ui.KeyIn.Down, ui.Mods {}, Msg.Down)
+    v.row("root", ui.Box { h: .Fill, gap: 12.0 }.with_pad_all(12.0)) { mut v =>
+        v.col("left", ui.Box { w: .Fixed(360.0), h: .Fill, gap: 8.0 }) { mut v =>
+            v.field("filter", "Filter directories", s.filter, ui.FieldSpec {}) { move text => Msg.Filter(text) }
+            v.scroll("dirs", ui.Box { h: .Fill }) { mut v =>
+                let start = if s.sel > lead() { s.sel - lead() } else { 0 }
+                for i in start..s.shown.len() {
+                    let d = s.shown[i]
+                    let mark = match s.dirs[d].kind {
+                        .Pinned => "★ "
+                        .Repo => "● "
+                        .Plain => "   "
+                    }
+                    v.row_ix(d, ui.Box { style: if i == s.sel { picked } else { row } }) { mut v =>
+                        v.on_click(Msg.Select(i))
+                        v.text("name", "$mark${tilde(s.dirs[d].path, s.home)}", plain)
+                    }
+                }
+            }
+        }
+        v.scroll("detail", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+            if !s.shown.is_empty() {
+                v.text("path", tilde(s.dirs[s.shown[s.sel]].path, s.home), plain)
+                v.text("head", s.details.head, dim)
+                if !s.details.branches.is_empty() {
+                    v.spacer("gap1", .Fixed(1.0), .Fixed(12.0))
+                    v.text("bh", "BRANCHES", dim)
+                    for i in 0..s.details.branches.len() {
+                        v.row_ix(i, ui.Box {}) { mut v => v.text("b", s.details.branches[i], plain) }
+                    }
+                    v.spacer("gap2", .Fixed(1.0), .Fixed(12.0))
+                    let title = if s.details.changes.is_empty() { "CLEAN" } else { "CHANGES (${s.details.changes.len()})" }
+                    v.text("ch", title, dim)
+                    v.col("changes", ui.Box {}) { mut v =>
+                        for i in 0..s.details.changes.len() {
+                            v.row_ix(i, ui.Box {}) { mut v => v.text("c", s.details.changes[i], plain) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn update(mut s: State, move msg: Msg) needs { std.sys.Process } {
+    match move msg {
+        Msg.Filter(text) => {
+            s.filter = text
+            refilter(mut s)
+        }
+        Msg.Select(i) => s.sel = i
+        Msg.Up => s.sel = if s.sel > 0 { s.sel - 1 } else { 0 }
+        Msg.Down => s.sel = if s.sel + 1 < s.shown.len() { s.sel + 1 } else { s.sel }
+    }
+    show_selected(mut s)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let dirs = load_dirs(home)
+        let state = State { home, dirs }
+        refilter(mut state)
+        show_selected(mut state)
+        ui.app.run("bpm", 1000.0, 640.0, move state, draw) { s, move msg, _cmds => update(mut s, move msg) }
+    }
+}
