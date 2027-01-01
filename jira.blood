@@ -1,0 +1,35 @@
+/// Jira issues, from the snapshot that `zaira` keeps.
+namespace bpm
+
+const ISSUES: str = "SELECT COALESCE(v.url, v.key) AS id, v.key, v.project, v.summary, v.status, v.assignee, v.url, i.description FROM v_issues AS v JOIN issues AS i ON i.key = v.key ORDER BY v.updated DESC, v.key"
+
+pub fn issue_items(json: str) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let walk = std.json.Cursor.new(json)
+    loop {
+        let next = walk.next_elem() ?? .None
+        let .Some(r) = next else { break }
+        let key = text_at(r, ["key"])
+        let title = text_at(r, ["summary"])
+        let status = text_at(r, ["status"])
+        let who = text_at(r, ["assignee"])
+        let project = text_at(r, ["project"])
+        items.push(Item {
+            kind: .Issue, id: text_at(r, ["id"]), name: key.clone(), note: title.clone(), url: text_at(r, ["url"])
+            number: who.clone(), extra: project.clone(), code: status.clone(), body: text_at(r, ["description"])
+            filter: "$key $project $title $status $who"
+        })
+    }
+    items
+}
+
+fn load_jira(sync: bool, c: Config) -> Answer needs { std.sys.Fs, std.sys.Process } {
+    let job = Job.Jira { sync }
+    if sync {
+        let s = run(["zaira", "db", "sync", "--db", c.jira_db.clone(), "--name", "my-open-issues", "--jql", "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"], "", c, 300)
+        if !s.ok { return Answer { job, problem: oneline(s.err) } }
+    }
+    if !exists(c.jira_db) { return Answer { job, problem: "no Jira snapshot at ${tilde(c.jira_db, c.home)}; Reload fetches one with zaira" } }
+    let o = run(["zaira", "db", "query", "--format", "json", "--db", c.jira_db.clone(), ISSUES], "", c, 60)
+    if o.ok { Answer { job, items: issue_items(o.out) } } else { Answer { job, problem: oneline(o.err) } }
+}

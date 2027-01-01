@@ -1,0 +1,147 @@
+/// Repositories and pull requests, through `gh`.
+namespace bpm
+
+fn when(c: std.json.Cursor, move key: str) -> u64 {
+    let t: Option<std.time.Timestamp> = try std.time.parse_rfc3339(text_at(c, [key]))
+    if t is .Some(v) { v.ns.to_u64() / SECOND } else { 0 }
+}
+
+/// The items of a `gh repo list --json` answer.
+pub fn repo_items(json: str) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let walk = std.json.Cursor.new(json)
+    loop {
+        let next = walk.next_elem() ?? .None
+        let .Some(r) = next else { break }
+        let slug = text_at(r, ["nameWithOwner"])
+        if slug.is_empty() { continue }
+        let marks = ""
+        if r.bool_or("isPrivate", false) ?? false { marks.push(" private") }
+        if r.bool_or("isFork", false) ?? false { marks.push(" fork") }
+        if r.bool_or("isArchived", false) ?? false { marks.push(" archived") }
+        items.push(Item {
+            kind: .Repo, id: slug.clone(), name: slug.clone(), note: marks, repo: slug.clone(), filter: slug
+            url: text_at(r, ["url"]), body: text_at(r, ["description"]), updated: when(r, "pushedAt")
+            fork: r.bool_or("isFork", false) ?? false
+        })
+    }
+    items.sort_by() { a, b => b.updated.cmp(a.updated) }
+    items
+}
+
+fn load_repos(fresh: bool, c: Config) -> Answer needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let job = Job.Repos { fresh }
+    let owners: Vec<str> = [""]
+    for o in c.orgs { owners.push(o.clone()) }
+    let folder = "${c.home}/.cache/bpm"
+    let items: Vec<Item> = []
+    let now = wall()
+    for owner in owners {
+        let cache = "$folder/repos-${if owner.is_empty() { "me" } else { owner.clone() }}.json"
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(cache)
+        let saved = if st is .Some(s) { s.modified.ns.to_u64() / SECOND } else { 0 }
+        let json = ""
+        if !fresh && saved + 86400 > now { json = std.sys.Fs.read_text(cache) ?? "" }
+        if json.is_empty() {
+            let argv: Vec<str> = ["gh", "repo", "list"]
+            if !owner.is_empty() { argv.push(owner.clone()) }
+            for a in ["--limit", "1000", "--json", "nameWithOwner,description,url,isPrivate,isFork,isArchived,pushedAt"] { argv.push(a.clone()) }
+            let o = run(argv, "", c, 120)
+            // Without a network, an old list is better than none.
+            if !o.ok {
+                let old = repo_items(std.sys.Fs.read_text(cache) ?? "")
+                return Answer { job, problem: oneline(o.err), items: old }
+            }
+            json = o.out.clone()
+            let saved_ok: Option<()> = try {
+                std.sys.Fs.make_dir_all(folder)?
+                std.sys.Fs.write_atomic(cache, json)?
+            }
+            if saved_ok is .None { return Answer { job, problem: "cannot write $cache", items: repo_items(json) } }
+        }
+        for i in repo_items(json) { items.push(i.clone()) }
+    }
+    items.sort_by() { a, b => b.updated.cmp(a.updated) }
+    Answer { job, items }
+}
+
+/// The items of `gh pr list` or `gh search prs`, for `repo` when the answer doesn't name one.
+pub fn pr_items(json: str, repo: str) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let walk = std.json.Cursor.new(json)
+    loop {
+        let next = walk.next_elem() ?? .None
+        let .Some(r) = next else { break }
+        let number = "${r.u64_or("number", 0) ?? 0}"
+        let url = text_at(r, ["url"])
+        let title = text_at(r, ["title"])
+        // gh pr list leaves out the repository, which is also in the URL.
+        let parts = url.split("/")
+        let slug = if !repo.is_empty() { repo.clone() } else if parts.len() > 4 { "${parts[3]}/${parts[4]}" } else { continue }
+        let login = text_at(r, ["author", "login"])
+        let who = if login.is_empty() { "ghost" } else { login }
+        let draft = if r.bool_or("isDraft", false) ?? false { "draft " } else { "" }
+        items.push(Item {
+            kind: .Pr, id: url.clone(), name: "${basename(slug)} #$number", note: "$draft$title", repo: slug.clone()
+            number: number.clone(), url, updated: when(r, "createdAt"), extra: who.clone()
+            filter: "$slug #$number $title $who"
+        })
+    }
+    items
+}
+
+fn load_prs(root: str, mine: bool, c: Config) -> Answer needs { std.sys.Process } {
+    let job = Job.Prs { root: root.clone(), mine }
+    let fields = "number,title,author,createdAt,url,isDraft"
+    let argv: Vec<str> = if root.is_empty() {
+        ["gh", "search", "prs", "--author", "@me", "--state", "open", "--sort", "updated", "--limit", "200", "--json", "$fields,repository"]
+    } else { ["gh", "pr", "list", "--state", "open", "--limit", "200", "--json", fields] }
+    if mine && !root.is_empty() {
+        argv.push("--author")
+        argv.push("@me")
+    }
+    let o = run(argv, root, c, 60)
+    if o.ok { Answer { job, items: pr_items(o.out, "") } } else { Answer { job, problem: oneline(o.err) } }
+}
+
+fn load_pulls(repo: str, c: Config) -> Answer needs { std.sys.Process, std.sys.Clock } {
+    let job = Job.Pulls { repo: repo.clone() }
+    let o = run(["gh", "pr", "list", "--repo", repo.clone(), "--json", "number,title,author,url,createdAt,isDraft"], "", c, 60)
+    if !o.ok { return Answer { job, lines: [line(oneline(o.err), .Bad)] } }
+    let prs = pr_items(o.out, repo)
+    let lines: Vec<Line> = [line("PULL REQUESTS (${prs.len()})", .Accent)]
+    if prs.is_empty() { lines.push(line("none open", .Dim)) }
+    let now = wall()
+    for p in prs { lines.push(Line { text: "#${p.number}  ${age(p.updated, now)}  ${p.note}  ${p.extra}", item: .Some(p.clone()) }) }
+    Answer { job, lines }
+}
+
+/// The checks, review state and description in a `gh pr view --json` answer.
+pub fn pr_lines(json: str) -> Vec<Line> {
+    let r = std.json.Cursor.new(json)
+    let lines: Vec<Line> = [line("${text_at(r, ["headRefName"])} → ${text_at(r, ["baseRefName"])}  +${r.u64_or("additions", 0) ?? 0} -${r.u64_or("deletions", 0) ?? 0}", .Plain)]
+    let review = text_at(r, ["reviewDecision"])
+    if !review.is_empty() { lines.push(line(std.text.ascii_lower_str(review).replace("_", " "), .Warn)) }
+    lines.push(line("", .Plain))
+    lines.push(line("CHECKS", .Accent))
+    let any = false
+    if (r.opt_field("statusCheckRollup") ?? .None) is .Some(found) {
+        let walk = found
+        loop {
+            let next = walk.next_elem() ?? .None
+            let .Some(ch) = next else { break }
+            any = true
+            let result = text_at(ch, ["conclusion"])
+            if result.is_empty() { result = text_at(ch, ["state"]) }
+            if result.is_empty() { result = text_at(ch, ["status"]) }
+            let name = text_at(ch, ["name"])
+            if name.is_empty() { name = text_at(ch, ["context"]) }
+            lines.push(line("${std.text.ascii_lower_str(result)}  $name", if result == "SUCCESS" { .Good } else if result == "FAILURE" { .Bad } else { .Warn }))
+        }
+    }
+    if !any { lines.push(line("no checks", .Dim)) }
+    lines.push(line("", .Plain))
+    lines.push(line("DESCRIPTION", .Accent))
+    for l in text_at(r, ["body"]).lines() { lines.push(line(l, .Plain)) }
+    lines
+}

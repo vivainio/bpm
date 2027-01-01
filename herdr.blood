@@ -1,0 +1,97 @@
+/// Opening directories and agents in Herdr, through `herdr-app`.
+namespace bpm
+
+/// A space in `herdr-app ls`.
+pub struct Space { pub id: str, pub name: str, pub folder: str, pub active: bool, pub lazygit: str }
+
+pub fn parse_spaces(json: str) -> Vec<Space> {
+    let spaces: Vec<Space> = []
+    let .Some(list) = std.json.Cursor.new(json).opt_field("spaces") ?? .None else { return spaces }
+    let walk = list
+    loop {
+        let next = walk.next_elem() ?? .None
+        let .Some(s) = next else { break }
+        let lazygit = ""
+        if (s.opt_field("tabs") ?? .None) is .Some(found) {
+            let tabs = found
+            loop {
+                let more = tabs.next_elem() ?? .None
+                let .Some(t) = more else { break }
+                if std.text.ascii_lower_str(text_at(t, ["name"])) == "lazygit" { lazygit = text_at(t, ["id"]) }
+                if (t.opt_field("terminals") ?? .None) is .Some(inside) {
+                    let panes = inside
+                    loop {
+                        let pane = panes.next_elem() ?? .None
+                        let .Some(p) = pane else { break }
+                        if text_at(p, ["app"]) == "lazygit" { lazygit = text_at(t, ["id"]) }
+                    }
+                }
+            }
+        }
+        spaces.push(Space {
+            id: text_at(s, ["id"]), name: text_at(s, ["name"]), folder: slashes(text_at(s, ["folder"]))
+            active: s.bool_or("active", false) ?? false, lazygit
+        })
+    }
+    spaces
+}
+
+/// The space for a directory: its folder or, better, its name matches.
+pub fn find_space(spaces: Vec<Space>, dir: str, name: str) -> Option<Space> {
+    let best: Option<Space> = .None
+    let best_score: u64 = 0
+    for s in spaces {
+        let score: u64 = if s.folder == dir { 1 } else { 0 }
+        if !name.is_empty() && s.name == name { score += 2 }
+        if score > best_score || (score > 0 && score == best_score && s.active) {
+            best = .Some(s.clone())
+            best_score = score
+        }
+    }
+    best
+}
+
+fn herd(op: Herdr, dir: str, name: str, argv: Vec<str>, task: str, c: Config) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let listed = run(["herdr-app", "ls"], "", c, 20)
+    if !listed.ok {
+        // LazyGit works without Herdr too.
+        return if op is .LazyGit { open_terminal(dir, "lazygit", c) } else { oneline(listed.err) }
+    }
+    let spaces = parse_spaces(listed.out)
+    // Only switching goes by name; the others need the folder to be right.
+    let space = find_space(spaces, dir, if op is .Switch { name.clone() } else { "" })
+    let start: Vec<str> = ["--name", name.clone(), "--folder", dir.clone(), "--argv", std.json.encode(argv)]
+    let cmd: Vec<str> = ["herdr-app", "do"]
+    let here = match space { .Some(s) => s.id.clone(), .None => "" }
+    match op {
+        .Switch if !here.is_empty() => {
+            for a in ["space.select", "--id", here] { cmd.push(a.clone()) }
+            start.clear()
+        }
+        .LazyGit => {
+            let .Some(s) = space else { return open_terminal(dir, "lazygit", c) }
+            if s.lazygit.is_empty() {
+                for a in ["tab.new", "--space", here] { cmd.push(a.clone()) }
+            } else {
+                for a in ["tab.select", "--id", s.lazygit] { cmd.push(a.clone()) }
+                start.clear()
+            }
+        }
+        .NewTab => cmd.push("tab.new")
+        .Open | .Background if !here.is_empty() => {
+            for a in ["tab.new", "--space", here] { cmd.push(a.clone()) }
+        }
+        _ => cmd.push("space.new")
+    }
+    for a in start { cmd.push(a.clone()) }
+    if !task.is_empty() {
+        cmd.push("--task")
+        cmd.push(task.clone())
+    }
+    if op is .Background {
+        cmd.push("--focus")
+        cmd.push("false")
+    }
+    let o = run(cmd, "", c, 30)
+    if o.ok { "" } else { "Herdr: ${oneline(o.err)}" }
+}
