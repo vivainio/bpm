@@ -24,6 +24,9 @@ jobs:
       - uses: actions/checkout@v6
       # v0.0.28; it reads the version to install from package.blood.
       - uses: anomalyco/blood/.github/actions/setup-blood@c3b7430d145ebedb7248e0b92a86780d14c8c211
+        with:
+          # Its cache step uses an actions/cache that targets the deprecated Node.js 20.
+          cache: 'false'
       - run: blood check
       - run: blood test
       - run: blood build --release -o bpm
